@@ -769,6 +769,14 @@ class GkeCluster(BaseGkeCluster):
           f'{nodepool_config.egress_bandwidth_tier}'
       )
 
+    if nodepool_config.compact_placement:
+      # Compact placement asks GKE to place the node pool's nodes physically
+      # close together. GKE manages the underlying placement policy.
+      # https://cloud.google.com/kubernetes-engine/docs/how-to/compact-placement
+      cmd.flags['placement-type'] = 'COMPACT'
+      cmd.flags['max-surge-upgrade'] = 0
+      cmd.flags['max-unavailable-upgrade'] = 1
+
     if gcp_flags.GCE_PROVISIONING_MODEL.value == 'SPOT':
       cmd.args.append('--spot')
 

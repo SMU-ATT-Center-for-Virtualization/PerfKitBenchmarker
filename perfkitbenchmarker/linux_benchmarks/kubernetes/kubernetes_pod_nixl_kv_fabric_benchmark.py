@@ -223,6 +223,9 @@ def _GetMetadata(
       'gke_nodepool_egress_bandwidth_tier': getattr(
           nodepool, 'egress_bandwidth_tier', None
       ),
+      'gke_nodepool_compact_placement': getattr(
+          nodepool, 'compact_placement', False
+      ),
       'gke_node_machine_type': nodepool.machine_type,
       'gke_node_target': target.node_name,
       'gke_node_initiator': initiator.node_name,

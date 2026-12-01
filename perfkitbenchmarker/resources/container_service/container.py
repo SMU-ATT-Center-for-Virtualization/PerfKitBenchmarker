@@ -160,6 +160,8 @@ class BaseNodePoolConfig:
     gke_swap_config: Optional cloud-specific swap config instance.
     network: Optional cloud-specific network instance for the node pool.
     egress_bandwidth_tier: Optional egress bandwidth tier for the node pool.
+    compact_placement: Whether to request compact node placement. Only used by
+      the GCP/GKE provider.
   """
 
   def __init__(
@@ -196,6 +198,7 @@ class BaseNodePoolConfig:
     self.sandbox_config: container_spec_lib.SandboxSpec | None = None
     self.swap_config: swap_config_spec.SwapConfigSpec | None = None
     self.egress_bandwidth_tier: str | None = None
+    self.compact_placement: bool = False
     # Defined by GceVmSpec. Used by google_kubernetes_engine.
     self.network: Any | None = None
     self.max_local_disks: int | None
