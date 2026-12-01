@@ -196,6 +196,77 @@ class NetperfBenchmarkTestCase(parameterized.TestCase, unittest.TestCase):
       )
     self.assertIn('Failed to parse stdout', str(e.exception))
 
+  def testMaertsIsAllowed(self):
+    self.assertIn(
+        netperf_benchmark.TCP_MAERTS, netperf_benchmark.ALL_BENCHMARKS
+    )
+
+  def testParseNetperfMaertsOutput(self):
+    stdout = (
+        'OMNI Send TEST from 10.0.0.1 () port 0 AF_INET to 10.0.0.2 () '
+        'port 20201 AF_INET : histogram : interval : demo\n'
+        'Throughput,Throughput Units,50th Percentile Latency Microseconds,'
+        '90th Percentile Latency Microseconds,99th Percentile Latency '
+        'Microseconds,Stddev Latency Microseconds,Minimum Latency '
+        'Microseconds,Maximum Latency Microseconds,Confidence Iterations Run,'
+        'Throughput Confidence Width (%),Local Transport Retransmissions,'
+        'Remote Transport Retransmissions,Transport MSS bytes\n'
+        '49163.43,10^6bits/s,8,19,276,54.40,6,2102,1,-1.000,0,0,8844\n'
+    )
+    throughput_sample, latency_samples, histogram = (
+        netperf_benchmark.ParseNetperfOutput(
+            stdout, {}, netperf_benchmark.TCP_MAERTS, False
+        )
+    )
+    self.assertEqual('TCP_MAERTS_Throughput', throughput_sample.metric)
+    self.assertEqual(49163.43, throughput_sample.value)
+    self.assertEqual('Mbits/sec', throughput_sample.unit)
+    self.assertEqual('0', throughput_sample.metadata['netperf_retransmissions'])
+    self.assertEqual(
+        '0', throughput_sample.metadata['netserver_retransmissions']
+    )
+    self.assertEqual('8844', throughput_sample.metadata['netperf_mss'])
+    self.assertEqual([], latency_samples)
+    self.assertIsNone(histogram)
+
+  @flagsaver.flagsaver(
+      netperf_enable_histograms=True,
+      netperf_num_streams=[1],
+      netperf_tcp_stream_send_size_in_bytes=1048576,
+  )
+  def testRunNetperfMaerts(self):
+    stdout = (
+        'OMNI Send TEST from 10.0.0.1 () port 0 AF_INET to 10.0.0.2 () '
+        'port 20201 AF_INET : histogram : interval : demo\n'
+        'Throughput,Throughput Units,50th Percentile Latency Microseconds,'
+        '90th Percentile Latency Microseconds,99th Percentile Latency '
+        'Microseconds,Stddev Latency Microseconds,Minimum Latency '
+        'Microseconds,Maximum Latency Microseconds,Confidence Iterations Run,'
+        'Throughput Confidence Width (%),Local Transport Retransmissions,'
+        'Remote Transport Retransmissions,Transport MSS bytes\n'
+        '49163.43,10^6bits/s,8,19,276,54.40,6,2102,1,-1.000,0,0,8844\n'
+    )
+    vm = mock.MagicMock()
+    vm.RobustRemoteCommand.return_value = (
+        json.dumps(([stdout], [''], [0])),
+        '',
+    )
+    samples = netperf_benchmark.RunNetperf(
+        vm,
+        netperf_benchmark.TCP_MAERTS,
+        ['10.0.0.2'],
+        1,
+        ['10.0.0.1'],
+        60,
+    )
+    command = vm.RobustRemoteCommand.call_args[0][0]
+    self.assertIn('-d MAERTS', command)
+    self.assertIn('-m 1048576 -M 1048576', command)
+    self.assertNotIn('-v2', command)
+    metrics = {s.metric: s.value for s in samples}
+    self.assertEqual(49163.43, metrics['TCP_MAERTS_Throughput'])
+    self.assertEqual(49163.43, metrics['TCP_MAERTS_Throughput_1stream'])
+
   @flagsaver.flagsaver(netperf_benchmarks=[netperf_benchmark.TCP_STREAM])
   def testMultiStreams(self):
     self._ConfigureIpTypes()

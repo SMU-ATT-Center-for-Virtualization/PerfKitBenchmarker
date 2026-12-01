@@ -97,6 +97,9 @@ def GetPodMetadata(
           gcp_flags.GKE_ENABLE_DATAPLANE_V2.value,
           benchmark_spec.container_cluster.enable_network_policy,
       )),
+      'gke_nodepool_compact_placement': getattr(
+          nodepool, 'compact_placement', False
+      ),
       'gce_node_group': gcp_flags.GCE_NODE_GROUP.value,
   }
   metadata.update(extra)

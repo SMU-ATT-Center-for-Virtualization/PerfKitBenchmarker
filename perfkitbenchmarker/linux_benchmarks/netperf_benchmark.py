@@ -17,8 +17,8 @@ docs:
 https://hewlettpackard.github.io/netperf/doc/netperf.html
 manpage: http://manpages.ubuntu.com/manpages/maverick/man1/netperf.1.html
 
-Runs TCP_RR, TCP_CRR, and TCP_STREAM benchmarks from netperf across two
-machines.
+Runs TCP_RR, TCP_CRR, TCP_STREAM, and TCP_MAERTS benchmarks from netperf
+across two machines.
 """
 
 import collections
@@ -144,12 +144,21 @@ FLAG_NETPERF_PERF_RECORD = flags.DEFINE_boolean(
 TCP_RR = 'TCP_RR'
 TCP_CRR = 'TCP_CRR'
 TCP_STREAM = 'TCP_STREAM'
+TCP_MAERTS = 'TCP_MAERTS'
 UDP_RR = 'UDP_RR'
 UDP_STREAM = 'UDP_STREAM'
 SCTP_STREAM = 'SCTP_STREAM'
 
 TCP_BENCHMARKS = [TCP_RR, TCP_CRR, TCP_STREAM]
-ALL_BENCHMARKS = TCP_BENCHMARKS + [UDP_RR, UDP_STREAM, SCTP_STREAM]
+ALL_BENCHMARKS = TCP_BENCHMARKS + [
+    TCP_MAERTS,
+    UDP_RR,
+    UDP_STREAM,
+    SCTP_STREAM,
+]
+# Throughput benchmarks measure only throughput, so they should not enable
+# latency histograms even when netperf_enable_histograms is set.
+THROUGHPUT_BENCHMARKS = [TCP_STREAM, TCP_MAERTS, UDP_STREAM]
 
 flags.DEFINE_list(
     'netperf_benchmarks', TCP_BENCHMARKS, 'The netperf benchmark(s) to run.'
@@ -178,8 +187,8 @@ FLAGS = flags.FLAGS
 BENCHMARK_NAME = 'netperf'
 BENCHMARK_CONFIG = """
 netperf:
-  description: Run one or more of TCP_RR, TCP_CRR, UDP_RR, TCP_STREAM and
-               UDP_STREAM
+  description: Run one or more of TCP_RR, TCP_CRR, TCP_STREAM, TCP_MAERTS,
+               UDP_RR, UDP_STREAM and SCTP_STREAM
   vpc_peering: True
   vm_groups:
     vm_1:
@@ -516,8 +525,9 @@ def RunNetperf(
   """
   enable_latency_histograms = FLAGS.netperf_enable_histograms or num_streams > 1
   # Throughput benchmarks don't have latency histograms
-  enable_latency_histograms = enable_latency_histograms and (
-      benchmark_name not in ['TCP_STREAM', 'UDP_STREAM']
+  enable_latency_histograms = (
+      enable_latency_histograms
+      and benchmark_name not in THROUGHPUT_BENCHMARKS
   )
   # Flags:
   # -o specifies keys to include in CSV output.
@@ -564,7 +574,7 @@ def RunNetperf(
         f'-o {OUTPUT_SELECTOR}'
     )
 
-    if direction == 'STREAM':
+    if direction in ('STREAM', 'MAERTS'):
       if protocol == 'UDP':
         send_size = FLAGS.netperf_udp_stream_send_size_in_bytes
         netperf_cmd += ' -R 1'
@@ -574,8 +584,11 @@ def RunNetperf(
         send_size = _SCTP_SEND_SIZE.value
       else:
         raise ValueError(
-            f'Unsupported protocol for netperf stream benchmark: {protocol}'
+            'Unsupported protocol for netperf stream benchmark: '
+            f'{protocol}_{direction}'
         )
+      # Set both local and remote send sizes. MAERTS reverses the data
+      # direction, so the server performs the sends.
       netperf_cmd += f' -m {send_size} -M {send_size} '
       metadata['netperf_send_size_in_bytes'] = send_size
 
@@ -675,7 +688,7 @@ def RunNetperf(
       )
     output_samples = samples + [throughput_sample] + latency_samples
     # Create formatted output for TCP stream throughput metrics
-    if benchmark_name.upper() == 'TCP_STREAM':
+    if benchmark_name.upper() in (TCP_STREAM, TCP_MAERTS):
       output_samples.append(
           sample.Sample(
               throughput_sample.metric + '_1stream',
@@ -731,7 +744,7 @@ def RunNetperf(
     )
     # Create formatted output, following {benchmark_name}_Throughput_Xstream(s)
     # for TCP stream throughput metrics
-    if benchmark_name.upper() == 'TCP_STREAM':
+    if benchmark_name.upper() in (TCP_STREAM, TCP_MAERTS):
       total_throughput = next(
           s.value
           for s in samples

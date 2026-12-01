@@ -229,6 +229,9 @@ class NodepoolSpec(spec.BaseSpec):
     max_pods: Optional maximum number of pods per node in the nodepool.
     node_group: Optional existing GCE sole-tenant node group to create the
       nodepool's nodes in. Only supported by the GCP/GKE provider.
+    egress_bandwidth_tier: Optional egress bandwidth tier for the nodepool.
+    compact_placement: Whether to request compact node placement. Only
+      supported by the GCP/GKE provider.
   """
 
   vm_spec: virtual_machine_spec.BaseVmSpec
@@ -249,6 +252,8 @@ class NodepoolSpec(spec.BaseSpec):
     self.vm_spec: virtual_machine_spec.BaseVmSpec
     self.machine_families: list[str] | None
     self.sandbox_config: SandboxSpec | None
+    self.egress_bandwidth_tier: str | None
+    self.compact_placement: bool
     # For GCP TPUs:
     self.tpu_topology: str | None
     self.tpu_count: int | None
@@ -291,6 +296,17 @@ class NodepoolSpec(spec.BaseSpec):
         ),
         'vm_spec': (spec.PerCloudConfigDecoder, {}),
         'sandbox_config': (_SandboxDecoder, {'default': None}),
+        'egress_bandwidth_tier': (
+            option_decoders.EnumDecoder,
+            {
+                'default': None,
+                'valid_values': ['TIER_1'],
+            },
+        ),
+        'compact_placement': (
+            option_decoders.BooleanDecoder,
+            {'default': False},
+        ),
         'tpu_topology': (option_decoders.StringDecoder, {'default': None}),
         'tpu_count': (option_decoders.IntDecoder, {'default': None}),
         'swap_config': (

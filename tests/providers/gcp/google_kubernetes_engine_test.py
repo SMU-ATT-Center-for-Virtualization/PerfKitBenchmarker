@@ -476,6 +476,93 @@ class GoogleKubernetesEngineTestCase(PatchedObjectsTestCase):
       self.assertEqual(metadata['max_pods'], 64)
       self.assertEqual(metadata['nodepools']['dense']['max_pods'], 256)
 
+  def testCreateNodepoolEgressBandwidthTier(self):
+    spec = container_spec.ContainerClusterSpec(
+        'NAME',
+        **{
+            'cloud': 'GCP',
+            'vm_spec': {
+                'GCP': {
+                    'machine_type': 'fake-machine-type',
+                    'zone': 'us-central1-a',
+                    'project': 'fakeproject',
+                },
+            },
+            'nodepools': {
+                'tier1': {
+                    'egress_bandwidth_tier': 'TIER_1',
+                    'vm_spec': {
+                        'GCP': {
+                            'machine_type': 'fake-machine-type',
+                            'zone': 'us-central1-a',
+                            'project': 'fakeproject',
+                        },
+                    },
+                },
+            },
+        },
+    )
+    with self.patch_critical_objects() as issue_command:
+      cluster = google_kubernetes_engine.GkeCluster(spec)
+      cluster._Create()
+      create_cmd = issue_command.GetCommandWithSubstring('clusters create')
+      pool_cmd = issue_command.GetCommandWithSubstring(
+          'node-pools create tier1'
+      )
+      self.assertNotIn('--network-performance-configs', create_cmd)
+      self.assertIn(
+          '--network-performance-configs '
+          'total-egress-bandwidth-tier=TIER_1',
+          pool_cmd,
+      )
+      metadata = cluster.GetResourceMetadata()
+      self.assertEqual(
+          metadata['nodepools']['tier1']['egress_bandwidth_tier'],
+          'TIER_1',
+      )
+
+  def testCreateNodepoolCompactPlacement(self):
+    spec = container_spec.ContainerClusterSpec(
+        'NAME',
+        **{
+            'cloud': 'GCP',
+            'vm_spec': {
+                'GCP': {
+                    'machine_type': 'fake-machine-type',
+                    'zone': 'us-central1-a',
+                    'project': 'fakeproject',
+                },
+            },
+            'nodepools': {
+                'compact': {
+                    'compact_placement': True,
+                    'vm_spec': {
+                        'GCP': {
+                            'machine_type': 'fake-machine-type',
+                            'zone': 'us-central1-a',
+                            'project': 'fakeproject',
+                        },
+                    },
+                },
+            },
+        },
+    )
+    with self.patch_critical_objects() as issue_command:
+      cluster = google_kubernetes_engine.GkeCluster(spec)
+      cluster._Create()
+      create_cmd = issue_command.GetCommandWithSubstring('clusters create')
+      pool_cmd = issue_command.GetCommandWithSubstring(
+          'node-pools create compact'
+      )
+      self.assertNotIn('--placement-type', create_cmd)
+      self.assertIn('--placement-type COMPACT', pool_cmd)
+      self.assertIn('--max-surge-upgrade 0', pool_cmd)
+      self.assertIn('--max-unavailable-upgrade 1', pool_cmd)
+      metadata = cluster.GetResourceMetadata()
+      self.assertTrue(
+          metadata['nodepools']['compact']['compact_placement']
+      )
+
   @flagsaver.flagsaver(gke_addons='HttpLoadBalancing,NetworkPolicy')
   def testCreateDataplaneV2ConflictsWithLegacyNetworkPolicyAddon(self):
     spec = container_spec.ContainerClusterSpec(
