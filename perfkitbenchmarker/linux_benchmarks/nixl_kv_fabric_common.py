@@ -95,6 +95,13 @@ NUM_THREADS = flags.DEFINE_integer(
 PROGRESS_THREADS = flags.DEFINE_integer(
     'nixl_progress_threads', 0, 'NIXLBench progress threads.'
 )
+PIPELINE_DEPTH = flags.DEFINE_integer(
+    'nixl_pipeline_depth',
+    1,
+    'NIXLBench pipeline depth: number of transfer requests in flight per '
+    'thread.',
+    lower_bound=1,
+)
 TOTAL_BUFFER_SIZE = flags.DEFINE_string(
     'nixl_total_buffer_size',
     'auto',
@@ -246,10 +253,14 @@ def CheckPrerequisites(benchmark_config) -> None:
     raise errors.Config.InvalidValue(
         'nixl_num_iter must be positive and nixl_warmup_iter non-negative.'
     )
-  if NUM_THREADS.value <= 0 or PROGRESS_THREADS.value < 0:
+  if (
+      NUM_THREADS.value <= 0
+      or PROGRESS_THREADS.value < 0
+      or PIPELINE_DEPTH.value <= 0
+  ):
     raise errors.Config.InvalidValue(
-        'nixl_num_threads must be positive and nixl_progress_threads'
-        ' non-negative.'
+        'nixl_num_threads and nixl_pipeline_depth must be positive and '
+        'nixl_progress_threads non-negative.'
     )
   for raw_token in ISL_TOKENS.value:
     try:
@@ -556,6 +567,8 @@ def BuildNixlBenchCommand(
       str(NUM_THREADS.value),
       '--progress_threads',
       str(PROGRESS_THREADS.value),
+      '--pipeline_depth',
+      str(PIPELINE_DEPTH.value),
   ]
   if PROGRESS_THREADS.value > 0:
     args.append('--enable_pt')
@@ -703,6 +716,7 @@ def RunAsioCase(
       'nixl_warmup_iter': WARMUP_ITER.value,
       'nixl_num_threads': NUM_THREADS.value,
       'nixl_progress_threads': PROGRESS_THREADS.value,
+      'nixl_pipeline_depth': PIPELINE_DEPTH.value,
       'nixl_worker_count': WORKER_COUNT.value,
       'kvbench_model': case.model,
       'kvbench_model_config': case.model_config,
