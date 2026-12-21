@@ -1,0 +1,6 @@
+lcp create {{ vpp_interface_name }} host-if {{ host_interface }}
+set interface state {{ vpp_interface_name }} up
+set interface mtu packet {{ mtu }} {{ vpp_interface_name }}
+set interface ip address {{ vpp_interface_name }} {{ ipv4_address }}/{{ ipv4_prefixlen }}
+set ip neighbor static {{ vpp_interface_name }} {{ gateway_ip }} {{ gateway_mac }}
+ip route add {{ subnet_cidr }} via {{ gateway_ip }} {{ vpp_interface_name }}

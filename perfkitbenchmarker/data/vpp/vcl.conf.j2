@@ -1,0 +1,9 @@
+vcl {
+  app-socket-api {{ app_socket_dir }}
+  app-scope-local
+  app-scope-global
+  heapsize 512M
+  rx-fifo-size {{ fifo_size_mb * 1024 * 1024 }}
+  tx-fifo-size {{ fifo_size_mb * 1024 * 1024 }}
+  segment-size 134217728
+}

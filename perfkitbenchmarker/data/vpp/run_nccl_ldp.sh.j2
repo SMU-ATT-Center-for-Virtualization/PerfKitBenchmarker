@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export VCL_CONFIG={{ vcl_config_path }}
+export LDP_SID_BIT={{ ldp_sid_bit }}
+export NCCL_NET=Socket
+export NCCL_SOCKET_IFNAME={{ socket_ifname }}
+export NCCL_SOCKET_NTHREADS={{ socket_nthreads }}
+{% for key, value in extra_env.items() %}
+export {{ key }}={{ value }}
+{% endfor %}
+
+LD_PRELOAD_PATH={{ ldp_preload_path }}
+LOCAL_RANK="${OMPI_COMM_WORLD_LOCAL_RANK:-0}"
+case "$LOCAL_RANK" in
+{% for cores in rank_cores %}
+  {{ loop.index0 }}) CORE_LIST="{{ cores | join(',') }}" ;;
+{% endfor %}
+  *)
+    echo "unexpected local rank ${LOCAL_RANK}" >&2
+    exit 1
+    ;;
+esac
+
+exec taskset -c "${CORE_LIST}" env LD_PRELOAD="${LD_PRELOAD_PATH}" "$@"

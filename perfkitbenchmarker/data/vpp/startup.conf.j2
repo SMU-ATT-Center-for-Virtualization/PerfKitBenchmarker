@@ -1,0 +1,56 @@
+unix {
+  nodaemon
+  full-coredump
+  cli-listen /run/vpp/cli.sock
+  runtime-dir /run/vpp
+  gid vpp
+  exec /etc/vpp/bootstrap.vpp
+}
+
+api-trace {
+  on
+}
+
+api-segment {
+  gid vpp
+}
+
+socksvr {
+  default
+}
+
+cpu {
+  main-core {{ main_core }}
+  corelist-workers {{ worker_cores_csv }}
+}
+
+dpdk {
+  dev {{ pci_bdf }} {
+    name {{ vpp_interface_name }}
+    num-rx-queues {{ rx_queues }}
+    num-tx-queues {{ tx_queues }}
+  }
+  no-multi-seg
+  no-tx-checksum-offload
+}
+
+tcp {
+  mtu {{ mtu }}
+  no-csum-offload
+}
+
+plugins {
+  plugin dpdk_plugin.so { enable }
+  plugin linux_cp_plugin.so { enable }
+  plugin linux_nl_plugin.so { enable }
+}
+
+linux-cp {
+  lcp-sync
+  lcp-auto-subint
+}
+
+session {
+  enable
+  use-app-socket-api
+}
