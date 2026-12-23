@@ -1,0 +1,68 @@
+# Example suite for the pool scheduler.  Replace project and SSH source ranges
+# before using this against a real cloud project.
+provider: gcp
+gcp:
+  project: your-gcp-project
+  machine_type: n4-standard-2
+  image_family: ubuntu-2404-lts-amd64
+  image_project: ubuntu-os-cloud
+  os_type: ubuntu2404
+  ssh_user: scheduler
+  # Restrict this to the machine(s) running `python -m scheduler`.
+  ssh_source_ranges: [203.0.113.0/24]
+  boot_disk_size_gb: 50
+  # Optional: subnet_cidrs are allocated automatically as 10.10.N.0/24 when
+  # omitted.  A dedicated network is created per run and deleted by `destroy`.
+
+regions:
+  - region: us-central1
+    zones: [us-central1-a, us-central1-b, us-central1-c]
+    vm_count: 2
+  - region: europe-west1
+    zones: [europe-west1-b, europe-west1-c, europe-west1-d]
+    vm_count: 2
+  - region: asia-east1
+    zones: [asia-east1-a, asia-east1-b, asia-east1-c]
+    vm_count: 2
+
+workloads:
+  - name: ping
+    type: ping
+    repetitions: 2
+    flags:
+      ip_addresses: INTERNAL
+  - name: tcp-rr
+    type: netperf
+    repetitions: 1
+    timeout_seconds: 1200
+    flags:
+      ip_addresses: INTERNAL
+      netperf_benchmarks: [TCP_RR]
+      netperf_test_length: 30
+      netperf_num_streams: [1]
+
+scheduler:
+  max_parallel_jobs: 4
+  max_jobs_per_region: 2
+  max_attempts: 2
+  job_timeout_seconds: 1800
+  prepare_timeout_seconds: 1200
+  provision_attempts: 3
+  provision_retry_seconds: 30
+  provision_parallelism: 8
+  prepare_parallelism: 4
+  # Optional network-path limits.  A job counts against a rule when its two
+  # regions fall on opposite sides of the rule.
+  concurrency_rules:
+    - name: transatlantic
+      regions_a: [us-central1]
+      regions_b: [europe-west1]
+      max_concurrent: 1
+
+# Omit this section if results only need to stay local.  `publish` loads into a
+# table named <table_prefix>_<run_id> so retrying a load is idempotent.
+bigquery:
+  project: your-gcp-project
+  dataset: benchmark_results
+  table_prefix: scheduled_netperf
+  location: US
