@@ -200,6 +200,17 @@ _QUIC_CONNECTIONS = flags.DEFINE_integer(
     'Number of simultaneous QUIC connections to establish from the client.',
     lower_bound=1,
 )
+_QUIC_WORKERS = flags.DEFINE_integer(
+    'quic_transport_quic_workers',
+    0,
+    (
+        'Number of QUIC worker processes for bulk throughput. 0 selects '
+        'automatic mode (one worker per configured QUIC connection); 1 uses a '
+        'single process; values greater than 1 require at least as many QUIC '
+        'connections as workers. Multi-worker mode is supported for bulk only.'
+    ),
+    lower_bound=0,
+)
 _QUIC_STREAMS_PER_CONNECTION = flags.DEFINE_integer(
     'quic_transport_quic_streams_per_connection',
     None,
@@ -513,6 +524,64 @@ def _QuicStreamsPerConnection():
   return _STREAMS.value
 
 
+def ResolveQuicWorkers(workload=None, connections=None):
+  """Resolves the QUIC worker process count for the configured workload."""
+  workload = workload if workload is not None else _WORKLOAD.value
+  connections = (
+      connections if connections is not None else _QUIC_CONNECTIONS.value
+  )
+  configured = _QUIC_WORKERS.value
+  if connections <= 0:
+    raise ValueError(f'QUIC connections must be positive, got {connections}')
+  if workload != 'bulk':
+    if configured > 1:
+      raise ValueError(
+          f'--quic_transport_quic_workers={configured} is supported only '
+          f'for workload=bulk, not workload={workload}'
+      )
+    return 1
+  workers = connections if configured == 0 else configured
+  if workers > connections:
+    raise ValueError(
+        f'QUIC workers ({workers}) must not exceed QUIC connections '
+        f'({connections}); each worker needs at least one connection'
+    )
+  return workers
+
+
+def PartitionQuicConnections(total_connections, workers):
+  """Distributes total_connections across workers as evenly as possible."""
+  if total_connections <= 0:
+    raise ValueError(
+        f'QUIC connections must be positive, got {total_connections}'
+    )
+  if workers <= 0:
+    raise ValueError(f'QUIC workers must be positive, got {workers}')
+  if workers > total_connections:
+    raise ValueError(
+        f'QUIC workers ({workers}) must not exceed QUIC connections '
+        f'({total_connections}); each worker needs at least one connection'
+    )
+  base, remainder = divmod(total_connections, workers)
+  return [base + (1 if index < remainder else 0) for index in range(workers)]
+
+
+def GetQuicWorkerPorts(workers=None, base_port=None):
+  """Returns contiguous UDP ports for the configured QUIC workers."""
+  workers = workers if workers is not None else ResolveQuicWorkers()
+  base_port = _QUIC_PORT.value if base_port is None else base_port
+  if workers <= 0:
+    raise ValueError(f'QUIC workers must be positive, got {workers}')
+  if base_port <= 0:
+    raise ValueError(f'QUIC base port must be positive, got {base_port}')
+  last_port = base_port + workers - 1
+  if last_port > 65535:
+    raise ValueError(
+        f'QUIC worker port range {base_port}-{last_port} exceeds UDP port 65535'
+    )
+  return list(range(base_port, base_port + workers))
+
+
 def _GetQuicCongestionControls():
   """Returns the configured QUIC congestion control algorithms."""
   if _QUIC_CONGESTION_CONTROLS.value is not None:
@@ -726,11 +795,23 @@ def RemoveNetem(vm):
   vm.RemoteCommand(f'rm -f {_NETEM_MARKER_PATH}', ignore_failure=True)
 
 
+def _FormatPcapPortFilter(port):
+  if isinstance(port, (list, tuple, range)):
+    ports = [int(value) for value in port]
+    if not ports:
+      raise ValueError('pcap port list must not be empty')
+    if len(ports) == 1:
+      return f'udp port {ports[0]}'
+    return f'udp portrange {min(ports)}-{max(ports)}'
+  return f'udp port {port}'
+
+
 def BuildPcapStartCommand(interface, port, output_file, log_file):
+  port_filter = _FormatPcapPortFilter(port)
   return (
       f'sudo rm -f {output_file} {log_file}; '
       f'nohup sudo tcpdump -i {interface} -s 0 -U -w {output_file} '
-      f'"udp port {port}" > {log_file} 2>&1 < /dev/null & echo $!'
+      f'"{port_filter}" > {log_file} 2>&1 < /dev/null & echo $!'
   )
 
 
@@ -738,11 +819,12 @@ def BuildPcapStopCommand(pid):
   return f'sudo kill -INT {pid}'
 
 
-def StartPcapCapture(vm, peer_ip, output_file, log_file):
+def StartPcapCapture(vm, peer_ip, output_file, log_file, ports=None):
   """Starts tcpdump on the VM for QUIC UDP traffic to peer_ip."""
   interface = GetEgressInterface(vm, peer_ip)
+  capture_ports = _QUIC_PORT.value if ports is None else ports
   stdout, _ = vm.RemoteCommand(
-      BuildPcapStartCommand(interface, _QUIC_PORT.value, output_file, log_file)
+      BuildPcapStartCommand(interface, capture_ports, output_file, log_file)
   )
   pid = stdout.strip().splitlines()[-1].strip() if stdout.strip() else ''
   if not pid:
@@ -797,6 +879,49 @@ def BuildQuicServerCommand(
   )
 
 
+def _BuildQuicClientInvocation(
+    server_ip,
+    port,
+    streams,
+    duration_seconds,
+    timeout_seconds,
+    output_file,
+    binary_path=None,
+    connections=1,
+    workload='bulk',
+    request_bytes=64,
+    socket_buffer_bytes=1024 * 1024,
+    rate_mbps=0,
+    quic_version='v1',
+    affinity_prefix='',
+    congestion_control=None,
+    ready_file='',
+    start_file='',
+):
+  """Builds the direct QUIC client binary command without shell cleanup."""
+  binary = binary_path or quiche.QUICHE_BENCH_PATH
+  congestion_control = congestion_control or _QUIC_CONGESTION_CONTROL.value
+  ready_arg = f'--ready_file={ready_file} ' if ready_file else ''
+  start_arg = f'--start_file={start_file} ' if start_file else ''
+  return (
+      f'{affinity_prefix}{binary} --host={server_ip} --port={port} '
+      f'--server_name={_QUIC_SERVER_NAME} --alpn={_QUIC_ALPN} '
+      f'--connections={connections} --streams={streams} '
+      f'--workload={workload} --request_bytes={request_bytes} '
+      f'--socket_buffer_bytes={socket_buffer_bytes} '
+      f'--rate_mbps={rate_mbps} --quic_version={quic_version} '
+      f'--duration_seconds={duration_seconds} '
+      f'--chunk_bytes={_QUIC_CHUNK_BYTES.value} '
+      f'--congestion_control={congestion_control} '
+      f'--stream_window_bytes={_STREAM_WINDOW_BYTES.value} '
+      f'--connection_window_bytes={_CONNECTION_WINDOW_BYTES.value} '
+      f'--max_packet_size={_MAX_PACKET_SIZE.value} '
+      f'--timeout_seconds={timeout_seconds} '
+      f'{ready_arg}{start_arg}'
+      f'--output={output_file} client'
+  )
+
+
 def BuildQuicClientCommand(
     server_ip,
     port,
@@ -813,27 +938,73 @@ def BuildQuicClientCommand(
     quic_version='v1',
     affinity_prefix='',
     congestion_control=None,
+    ready_file='',
+    start_file='',
 ):
-  """Builds the QUIC client command."""
-  binary = binary_path or quiche.QUICHE_BENCH_PATH
-  congestion_control = congestion_control or _QUIC_CONGESTION_CONTROL.value
-  return (
-      f'rm -f {output_file}; '
-      f'{affinity_prefix}{binary} --host={server_ip} --port={port} '
-      f'--server_name={_QUIC_SERVER_NAME} --alpn={_QUIC_ALPN} '
-      f'--connections={connections} --streams={streams} '
-      f'--workload={workload} --request_bytes={request_bytes} '
-      f'--socket_buffer_bytes={socket_buffer_bytes} '
-      f'--rate_mbps={rate_mbps} --quic_version={quic_version} '
-      f'--duration_seconds={duration_seconds} '
-      f'--chunk_bytes={_QUIC_CHUNK_BYTES.value} '
-      f'--congestion_control={congestion_control} '
-      f'--stream_window_bytes={_STREAM_WINDOW_BYTES.value} '
-      f'--connection_window_bytes={_CONNECTION_WINDOW_BYTES.value} '
-      f'--max_packet_size={_MAX_PACKET_SIZE.value} '
-      f'--timeout_seconds={timeout_seconds} '
-      f'--output={output_file} client'
+  """Builds the foreground QUIC client command."""
+  invocation = _BuildQuicClientInvocation(
+      server_ip=server_ip,
+      port=port,
+      streams=streams,
+      duration_seconds=duration_seconds,
+      timeout_seconds=timeout_seconds,
+      output_file=output_file,
+      binary_path=binary_path,
+      connections=connections,
+      workload=workload,
+      request_bytes=request_bytes,
+      socket_buffer_bytes=socket_buffer_bytes,
+      rate_mbps=rate_mbps,
+      quic_version=quic_version,
+      affinity_prefix=affinity_prefix,
+      congestion_control=congestion_control,
+      ready_file=ready_file,
+      start_file=start_file,
   )
+  return f'rm -f {output_file}; {invocation}'
+
+
+def BuildQuicClientBackgroundCommand(
+    server_ip,
+    port,
+    streams,
+    duration_seconds,
+    timeout_seconds,
+    output_file,
+    log_file,
+    binary_path=None,
+    connections=1,
+    workload='bulk',
+    request_bytes=64,
+    socket_buffer_bytes=1024 * 1024,
+    rate_mbps=0,
+    quic_version='v1',
+    affinity_prefix='',
+    congestion_control=None,
+    ready_file='',
+    start_file='',
+):
+  """Builds a background QUIC worker command that prints its shell PID."""
+  invocation = _BuildQuicClientInvocation(
+      server_ip=server_ip,
+      port=port,
+      streams=streams,
+      duration_seconds=duration_seconds,
+      timeout_seconds=timeout_seconds,
+      output_file=output_file,
+      binary_path=binary_path,
+      connections=connections,
+      workload=workload,
+      request_bytes=request_bytes,
+      socket_buffer_bytes=socket_buffer_bytes,
+      rate_mbps=rate_mbps,
+      quic_version=quic_version,
+      affinity_prefix=affinity_prefix,
+      congestion_control=congestion_control,
+      ready_file=ready_file,
+      start_file=start_file,
+  )
+  return f'nohup {invocation} > {log_file} 2>&1 < /dev/null & echo $!'
 
 
 def BuildNetperfCommandTemplate(
@@ -1025,8 +1196,546 @@ def _WaitForFile(vm, path, timeout_seconds, description):
   )
 
 
+def _WaitForFiles(vm, paths, timeout_seconds, description):
+  if not paths:
+    return
+  test_cmd = ' && '.join(f'test -f {path}' for path in paths)
+  deadline = time.monotonic() + timeout_seconds
+  while time.monotonic() < deadline:
+    if vm.TryRemoteCommand(test_cmd):
+      return
+    time.sleep(0.2)
+  raise errors.Benchmarks.RunError(
+      f'Timed out after {timeout_seconds}s waiting for {description} on '
+      f'{vm.name}: {", ".join(paths)}'
+  )
+
+
 def _SnapshotCpu(vm):
   return time.monotonic(), GetProcStat(vm)
+
+
+def _SumCpuDicts(results):
+  keys = sorted(
+      {key for result in results for key in result.get('cpu', {}).keys()}
+  )
+  return {
+      key: sum(
+          float(result.get('cpu', {}).get(key, 0.0) or 0.0)
+          for result in results
+      )
+      for key in keys
+  }
+
+
+def AggregateQuicStats(results):
+  """Aggregates per-worker QUIC stats from harness JSON results."""
+  stats_list = [result.get('quic', {}) for result in results]
+  keys = sorted({key for stats in stats_list for key in stats.keys()})
+  aggregated = {}
+  for key in keys:
+    if key == 'srtt_us':
+      weighted_sum = 0.0
+      weight_sum = 0.0
+      for stats in stats_list:
+        value = float(stats.get(key, 0.0) or 0.0)
+        weight = float(stats.get('packets_received', 0.0) or 0.0)
+        if weight <= 0.0:
+          weight = 1.0
+        weighted_sum += value * weight
+        weight_sum += weight
+      aggregated[key] = weighted_sum / weight_sum if weight_sum else 0.0
+    elif key == 'min_rtt_us':
+      positive = [
+          float(stats.get(key, 0.0) or 0.0)
+          for stats in stats_list
+          if float(stats.get(key, 0.0) or 0.0) > 0.0
+      ]
+      aggregated[key] = min(positive) if positive else 0.0
+    else:
+      aggregated[key] = sum(
+          float(stats.get(key, 0.0) or 0.0) for stats in stats_list
+      )
+  return aggregated
+
+
+def _MinPositiveField(results, field):
+  values = [
+      result[field]
+      for result in results
+      if result.get(field) is not None and float(result[field]) > 0.0
+  ]
+  if not values:
+    return 0.0
+  return min(values)
+
+
+def AggregateQuicWorkerResults(client_results, server_results):
+  """Aggregates per-worker QUIC client and server JSON results."""
+  if not client_results or not server_results:
+    raise ValueError('QUIC worker results must not be empty')
+  if len(client_results) != len(server_results):
+    raise ValueError(
+        'QUIC client and server worker result counts differ: '
+        f'{len(client_results)} vs {len(server_results)}'
+    )
+  first_client = client_results[0]
+  first_server = server_results[0]
+  aggregate_client = {
+      'role': 'client',
+      'status': 'ok',
+      'error': '',
+      'transport': 'QUIC',
+      'implementation': first_client.get('implementation', 'QUICHE'),
+      'workload': first_client.get('workload', _WORKLOAD.value),
+      'quic_version': first_client.get('quic_version', 'RFCv1'),
+      'alpn': first_client.get('alpn', ''),
+      'host': first_client.get('host', ''),
+      'congestion_control': first_client.get(
+          'congestion_control', _QUIC_CONGESTION_CONTROL.value
+      ),
+      'connections': sum(
+          int(result.get('connections', 0)) for result in client_results
+      ),
+      'streams': first_client.get('streams', 0),
+      'total_streams': sum(
+          int(result.get('total_streams', 0)) for result in client_results
+      ),
+      'chunk_bytes': first_client.get('chunk_bytes', _QUIC_CHUNK_BYTES.value),
+      'rate_mbps': sum(
+          float(result.get('rate_mbps', 0.0) or 0.0)
+          for result in client_results
+      ),
+      'socket_buffer_requested_bytes': first_client.get(
+          'socket_buffer_requested_bytes', _QUIC_SOCKET_BUFFER_BYTES.value
+      ),
+      'socket_buffer_effective_receive_bytes': _MinPositiveField(
+          client_results, 'socket_buffer_effective_receive_bytes'
+      ),
+      'socket_buffer_effective_send_bytes': _MinPositiveField(
+          client_results, 'socket_buffer_effective_send_bytes'
+      ),
+      'max_packet_size': first_client.get(
+          'max_packet_size', _MAX_PACKET_SIZE.value
+      ),
+      'stream_window_bytes': first_client.get(
+          'stream_window_bytes', _STREAM_WINDOW_BYTES.value
+      ),
+      'connection_window_bytes': first_client.get(
+          'connection_window_bytes', _CONNECTION_WINDOW_BYTES.value
+      ),
+      'handshake_seconds': max(
+          float(result.get('handshake_seconds', 0.0) or 0.0)
+          for result in client_results
+      ),
+      'duration_seconds': max(
+          float(result.get('duration_seconds', 0.0) or 0.0)
+          for result in client_results
+      ),
+      'transfer_duration_seconds': max(
+          float(result.get('transfer_duration_seconds', 0.0) or 0.0)
+          for result in client_results
+      ),
+      'bytes_sent': sum(
+          int(result.get('bytes_sent', 0)) for result in client_results
+      ),
+      'throughput_mbps': sum(
+          float(result.get('throughput_mbps', 0.0) or 0.0)
+          for result in client_results
+      ),
+      'streams_acked': sum(
+          int(result.get('streams_acked', 0)) for result in client_results
+      ),
+      'cpu': _SumCpuDicts(client_results),
+      'quic': AggregateQuicStats(client_results),
+  }
+  aggregate_server = {
+      'role': 'server',
+      'status': 'ok',
+      'error': '',
+      'transport': 'QUIC',
+      'implementation': first_server.get('implementation', 'QUICHE'),
+      'workload': first_server.get('workload', _WORKLOAD.value),
+      'quic_version': first_server.get('quic_version', 'RFCv1'),
+      'alpn': first_server.get('alpn', ''),
+      'congestion_control': first_server.get(
+          'congestion_control', _QUIC_CONGESTION_CONTROL.value
+      ),
+      'connections': sum(
+          int(result.get('connections', 0)) for result in server_results
+      ),
+      'streams': first_server.get('streams', 0),
+      'total_streams': sum(
+          int(result.get('total_streams', 0)) for result in server_results
+      ),
+      'accepted_streams': sum(
+          int(result.get('accepted_streams', 0)) for result in server_results
+      ),
+      'finished_streams': sum(
+          int(result.get('finished_streams', 0)) for result in server_results
+      ),
+      'chunk_bytes': first_server.get('chunk_bytes', _QUIC_CHUNK_BYTES.value),
+      'request_bytes': first_server.get('request_bytes', _REQUEST_BYTES.value),
+      'socket_buffer_requested_bytes': first_server.get(
+          'socket_buffer_requested_bytes', _QUIC_SOCKET_BUFFER_BYTES.value
+      ),
+      'socket_buffer_effective_receive_bytes': _MinPositiveField(
+          server_results, 'socket_buffer_effective_receive_bytes'
+      ),
+      'socket_buffer_effective_send_bytes': _MinPositiveField(
+          server_results, 'socket_buffer_effective_send_bytes'
+      ),
+      'max_packet_size': first_server.get(
+          'max_packet_size', _MAX_PACKET_SIZE.value
+      ),
+      'stream_window_bytes': first_server.get(
+          'stream_window_bytes', _STREAM_WINDOW_BYTES.value
+      ),
+      'connection_window_bytes': first_server.get(
+          'connection_window_bytes', _CONNECTION_WINDOW_BYTES.value
+      ),
+      'duration_seconds': max(
+          float(result.get('duration_seconds', 0.0) or 0.0)
+          for result in server_results
+      ),
+      'bytes_received': sum(
+          int(result.get('bytes_received', 0)) for result in server_results
+      ),
+      'bytes_sent': sum(
+          int(result.get('bytes_sent', 0)) for result in server_results
+      ),
+      'requests_received': sum(
+          int(result.get('requests_received', 0)) for result in server_results
+      ),
+      'requests_echoed': sum(
+          int(result.get('requests_echoed', 0)) for result in server_results
+      ),
+      'throughput_mbps': sum(
+          float(result.get('throughput_mbps', 0.0) or 0.0)
+          for result in server_results
+      ),
+      'response_throughput_mbps': sum(
+          float(result.get('response_throughput_mbps', 0.0) or 0.0)
+          for result in server_results
+      ),
+      'cpu': _SumCpuDicts(server_results),
+      'quic': AggregateQuicStats(server_results),
+  }
+  return aggregate_client, aggregate_server
+
+
+def ValidateQuicWorkerResults(tag, client_results, server_results):
+  """Validates per-worker bulk QUIC byte counts and throughputs."""
+  if len(client_results) != len(server_results):
+    raise errors.Benchmarks.RunError(
+        f'QUIC worker result count mismatch for {tag}: '
+        f'clients={len(client_results)}, servers={len(server_results)}'
+    )
+  total_client_bytes = 0
+  total_server_bytes = 0
+  total_throughput = 0.0
+  for index, (client_result, server_result) in enumerate(
+      zip(client_results, server_results)
+  ):
+    client_bytes = int(client_result.get('bytes_sent', 0))
+    server_bytes = int(server_result.get('bytes_received', 0))
+    if client_bytes <= 0 or client_bytes != server_bytes:
+      raise errors.Benchmarks.RunError(
+          f'QUIC worker {index} byte count mismatch for {tag}: '
+          f'client={client_bytes}, server={server_bytes}'
+      )
+    worker_throughput = float(client_result.get('throughput_mbps', 0.0))
+    if worker_throughput <= 0.0:
+      raise errors.Benchmarks.RunError(
+          f'QUIC worker {index} throughput was non-positive for {tag}: '
+          f'{client_result}'
+      )
+    total_client_bytes += client_bytes
+    total_server_bytes += server_bytes
+    total_throughput += worker_throughput
+  if total_client_bytes != total_server_bytes:
+    raise errors.Benchmarks.RunError(
+        f'QUIC aggregate byte count mismatch for {tag}: '
+        f'client={total_client_bytes}, server={total_server_bytes}'
+    )
+  return total_client_bytes, total_throughput
+
+
+def _RunQuicMultiWorkerTrial(
+    client_vm,
+    server_vm,
+    duration_seconds,
+    tag,
+    client_clk,
+    server_clk,
+    congestion_control,
+    workers,
+    worker_connections,
+    ports,
+):
+  """Runs one synchronized multi-worker QUIC bulk trial."""
+  timeout_seconds = int(duration_seconds + 30)
+  cert_file = posixpath.join(quiche.QUICHE_BENCH_DIR, 'cert.pem')
+  key_file = posixpath.join(quiche.QUICHE_BENCH_DIR, 'key.pem')
+  server_jsons = []
+  server_readies = []
+  server_logs = []
+  client_jsons = []
+  client_readies = []
+  client_logs = []
+  for index in range(workers):
+    server_jsons.append(
+        posixpath.join(vm_util.VM_TMP_DIR, f'quic_server_{tag}_w{index}.json')
+    )
+    server_readies.append(
+        posixpath.join(vm_util.VM_TMP_DIR, f'quic_server_{tag}_w{index}.ready')
+    )
+    server_logs.append(
+        posixpath.join(vm_util.VM_TMP_DIR, f'quic_server_{tag}_w{index}.log')
+    )
+    client_jsons.append(
+        posixpath.join(vm_util.VM_TMP_DIR, f'quic_client_{tag}_w{index}.json')
+    )
+    client_readies.append(
+        posixpath.join(vm_util.VM_TMP_DIR, f'quic_client_{tag}_w{index}.ready')
+    )
+    client_logs.append(
+        posixpath.join(vm_util.VM_TMP_DIR, f'quic_client_{tag}_w{index}.log')
+    )
+  start_file = posixpath.join(vm_util.VM_TMP_DIR, f'quic_start_{tag}')
+  server_pcap = posixpath.join(vm_util.VM_TMP_DIR, f'quic_server_{tag}.pcap')
+  server_pcap_log = posixpath.join(
+      vm_util.VM_TMP_DIR, f'quic_server_{tag}.pcap.log'
+  )
+  client_pcap = posixpath.join(vm_util.VM_TMP_DIR, f'quic_client_{tag}.pcap')
+  client_pcap_log = posixpath.join(
+      vm_util.VM_TMP_DIR, f'quic_client_{tag}.pcap.log'
+  )
+  per_worker_rate = (
+      _QUIC_RATE_MBPS.value / workers if _QUIC_RATE_MBPS.value else 0.0
+  )
+  server_cmds = []
+  client_cmds = []
+  for index in range(workers):
+    server_cmds.append(
+        BuildQuicServerCommand(
+            port=ports[index],
+            cert_file=cert_file,
+            key_file=key_file,
+            connections=worker_connections[index],
+            streams=_QuicStreamsPerConnection(),
+            workload=_WORKLOAD.value,
+            request_bytes=_REQUEST_BYTES.value,
+            socket_buffer_bytes=_QUIC_SOCKET_BUFFER_BYTES.value,
+            congestion_control=congestion_control,
+            quic_version=_QUIC_VERSION.value,
+            affinity_prefix=BuildServerAffinityPrefix(),
+            timeout_seconds=timeout_seconds,
+            ready_file=server_readies[index],
+            output_file=server_jsons[index],
+            log_file=server_logs[index],
+        )
+    )
+    client_cmds.append(
+        BuildQuicClientBackgroundCommand(
+            server_ip=server_vm.internal_ip,
+            port=ports[index],
+            connections=worker_connections[index],
+            streams=_QuicStreamsPerConnection(),
+            workload=_WORKLOAD.value,
+            request_bytes=_REQUEST_BYTES.value,
+            socket_buffer_bytes=_QUIC_SOCKET_BUFFER_BYTES.value,
+            rate_mbps=per_worker_rate,
+            congestion_control=congestion_control,
+            quic_version=_QUIC_VERSION.value,
+            affinity_prefix=BuildClientAffinityPrefix(),
+            duration_seconds=duration_seconds,
+            timeout_seconds=timeout_seconds,
+            output_file=client_jsons[index],
+            log_file=client_logs[index],
+            ready_file=client_readies[index],
+            start_file=start_file,
+        )
+    )
+
+  server_pids = []
+  client_pids = []
+  server_pcap_pid = ''
+  client_pcap_pid = ''
+  try:
+    for server_cmd in server_cmds:
+      stdout, _ = server_vm.RemoteCommand(server_cmd)
+      pid = stdout.strip().splitlines()[-1] if stdout.strip() else ''
+      if pid:
+        server_pids.append(pid)
+    if len(server_pids) != workers:
+      raise errors.Benchmarks.RunError(
+          f'Unable to start all QUIC server workers for {tag}: '
+          f'{len(server_pids)}/{workers} PIDs'
+      )
+    _WaitForFiles(
+        server_vm,
+        server_readies,
+        timeout_seconds=30,
+        description='QUIC worker ready files',
+    )
+    if _PCAP.value:
+      server_pcap_pid = StartPcapCapture(
+          server_vm,
+          client_vm.internal_ip,
+          server_pcap,
+          server_pcap_log,
+          ports=ports,
+      )
+      client_pcap_pid = StartPcapCapture(
+          client_vm,
+          server_vm.internal_ip,
+          client_pcap,
+          client_pcap_log,
+          ports=ports,
+      )
+
+    server_start_wall, server_start_stat = _SnapshotCpu(server_vm)
+    client_start_wall, client_start_stat = _SnapshotCpu(client_vm)
+    _CleanupRemoteFiles(client_vm, client_jsons + client_readies + [start_file])
+    stdout, _ = client_vm.RemoteCommand('; '.join(client_cmds), timeout=30)
+    client_pids = [
+        line.strip() for line in stdout.splitlines() if line.strip().isdigit()
+    ]
+    if len(client_pids) != workers:
+      raise errors.Benchmarks.RunError(
+          f'Unable to start all QUIC client workers for {tag}: '
+          f'{len(client_pids)}/{workers} PIDs; output={stdout!r}'
+      )
+    _WaitForFiles(
+        client_vm,
+        client_readies,
+        timeout_seconds=30,
+        description='QUIC client worker ready files',
+    )
+    client_vm.RemoteCommand(f'touch {start_file}')
+    _WaitForFiles(
+        client_vm,
+        client_jsons,
+        timeout_seconds=int(duration_seconds + 60),
+        description='QUIC client worker results',
+    )
+    client_end_wall, client_end_stat = _SnapshotCpu(client_vm)
+    _WaitForFiles(
+        server_vm,
+        server_jsons,
+        timeout_seconds=int(duration_seconds + 60),
+        description='QUIC server worker results',
+    )
+    server_end_wall, server_end_stat = _SnapshotCpu(server_vm)
+
+    client_results = []
+    for index, client_json in enumerate(client_jsons):
+      stdout, _ = client_vm.RemoteCommand(f'cat {client_json}')
+      client_results.append(ParseQuicResult(stdout, f'client worker {index}'))
+    server_results = []
+    for index, server_json in enumerate(server_jsons):
+      stdout, _ = server_vm.RemoteCommand(f'cat {server_json}')
+      server_results.append(ParseQuicResult(stdout, f'server worker {index}'))
+    if _PCAP.value:
+      StopPcapCapture(server_vm, server_pcap_pid)
+      server_pcap_pid = ''
+      StopPcapCapture(client_vm, client_pcap_pid)
+      client_pcap_pid = ''
+      server_vm.RemoteCommand(
+          f'sudo chmod 644 {server_pcap}', ignore_failure=True
+      )
+      client_vm.RemoteCommand(
+          f'sudo chmod 644 {client_pcap}', ignore_failure=True
+      )
+      local_dir = vm_util.GetTempDir()
+      server_vm.PullFile(local_dir, server_pcap)
+      client_vm.PullFile(local_dir, client_pcap)
+  except Exception:
+    for index, server_log in enumerate(server_logs):
+      log_stdout, _ = server_vm.RemoteCommand(
+          f'cat {server_log}', ignore_failure=True
+      )
+      if log_stdout:
+        logging.error(
+            'QUIC server worker %d log for %s:\n%s',
+            index,
+            tag,
+            log_stdout,
+        )
+    for index, client_log in enumerate(client_logs):
+      log_stdout, _ = client_vm.RemoteCommand(
+          f'cat {client_log}', ignore_failure=True
+      )
+      if log_stdout:
+        logging.error(
+            'QUIC client worker %d log for %s:\n%s',
+            index,
+            tag,
+            log_stdout,
+        )
+    raise
+  finally:
+    if server_pcap_pid:
+      StopPcapCapture(server_vm, server_pcap_pid)
+    if client_pcap_pid:
+      StopPcapCapture(client_vm, client_pcap_pid)
+    for pid in server_pids:
+      server_vm.RemoteCommand(f'kill -9 {pid}', ignore_failure=True)
+    for pid in client_pids:
+      client_vm.RemoteCommand(f'kill -9 {pid}', ignore_failure=True)
+    _CleanupRemoteFiles(
+        server_vm,
+        server_jsons
+        + server_readies
+        + server_logs
+        + [server_pcap, server_pcap_log],
+    )
+    _CleanupRemoteFiles(
+        client_vm,
+        client_jsons
+        + client_readies
+        + client_logs
+        + [start_file, client_pcap, client_pcap_log],
+    )
+
+  total_client_bytes, total_throughput = ValidateQuicWorkerResults(
+      tag, client_results, server_results
+  )
+  aggregate_client, aggregate_server = AggregateQuicWorkerResults(
+      client_results, server_results
+  )
+  elapsed = max(
+      client_end_wall - client_start_wall,
+      server_end_wall - server_start_wall,
+  )
+  return Measurement(
+      transport='QUIC',
+      throughput_mbps=total_throughput,
+      delivered_bytes=total_client_bytes,
+      elapsed_seconds=elapsed,
+      client_cpu=ComputeCpuDelta(
+          client_start_stat,
+          client_end_stat,
+          client_clk,
+          client_end_wall - client_start_wall,
+      ),
+      server_cpu=ComputeCpuDelta(
+          server_start_stat,
+          server_end_stat,
+          server_clk,
+          server_end_wall - server_start_wall,
+      ),
+      native={
+          'client': aggregate_client,
+          'server': aggregate_server,
+          'clients': client_results,
+          'servers': server_results,
+          'workers': workers,
+          'worker_connections': worker_connections,
+          'worker_ports': ports,
+      },
+  )
 
 
 def _RunQuicTrial(
@@ -1040,6 +1749,27 @@ def _RunQuicTrial(
 ):
   """Runs one QUIC trial and returns a Measurement."""
   congestion_control = congestion_control or _QUIC_CONGESTION_CONTROL.value
+  try:
+    workers = ResolveQuicWorkers()
+    worker_connections = PartitionQuicConnections(
+        _QUIC_CONNECTIONS.value, workers
+    )
+    ports = GetQuicWorkerPorts(workers)
+  except ValueError as exc:
+    raise errors.Benchmarks.RunError(str(exc)) from exc
+  if workers > 1:
+    return _RunQuicMultiWorkerTrial(
+        client_vm,
+        server_vm,
+        duration_seconds,
+        tag,
+        client_clk,
+        server_clk,
+        congestion_control,
+        workers,
+        worker_connections,
+        ports,
+    )
   timeout_seconds = int(duration_seconds + 30)
   server_json = posixpath.join(vm_util.VM_TMP_DIR, f'quic_server_{tag}.json')
   server_ready = posixpath.join(vm_util.VM_TMP_DIR, f'quic_server_{tag}.ready')
@@ -1391,6 +2121,22 @@ def _BuildSamples(measurement, trial):
     metadata['request_bytes'] = _REQUEST_BYTES.value
   if measurement.transport == 'QUIC':
     client = measurement.native['client']
+    worker_connections = measurement.native.get('worker_connections')
+    worker_ports = measurement.native.get('worker_ports')
+    if worker_connections is None:
+      try:
+        resolved_workers = ResolveQuicWorkers()
+        worker_connections = PartitionQuicConnections(
+            _QUIC_CONNECTIONS.value, resolved_workers
+        )
+      except ValueError:
+        worker_connections = [_QUIC_CONNECTIONS.value]
+    if worker_ports is None:
+      try:
+        worker_ports = GetQuicWorkerPorts(len(worker_connections))
+      except ValueError:
+        worker_ports = [_QUIC_PORT.value]
+    quic_workers = measurement.native.get('workers', len(worker_connections))
     metadata.update({
         'implementation': 'QUICHE',
         'quic_version': client.get('quic_version', 'RFCv1'),
@@ -1403,6 +2149,9 @@ def _BuildSamples(measurement, trial):
         'total_quic_streams': (
             _QUIC_CONNECTIONS.value * _QuicStreamsPerConnection()
         ),
+        'quic_workers': quic_workers,
+        'quic_worker_connections': worker_connections,
+        'quic_worker_ports': worker_ports,
         'chunk_bytes': _QUIC_CHUNK_BYTES.value,
         'max_packet_size': _MAX_PACKET_SIZE.value,
         'stream_window_bytes': _STREAM_WINDOW_BYTES.value,
@@ -1701,6 +2450,9 @@ def Prepare(benchmark_spec):
     BuildClientAffinityPrefix()
     BuildServerAffinityPrefix()
     netem_spec = GetNetemSpec()
+    quic_workers = ResolveQuicWorkers()
+    PartitionQuicConnections(_QUIC_CONNECTIONS.value, quic_workers)
+    quic_ports = GetQuicWorkerPorts(quic_workers)
   except ValueError as exc:
     raise errors.Benchmarks.PrepareException(str(exc)) from exc
 
@@ -1745,7 +2497,10 @@ def Prepare(benchmark_spec):
   )
   server_vm.RemoteCommand(f'chmod 600 {key_file}')
 
-  server_vm.AllowPort(_QUIC_PORT.value)
+  if len(quic_ports) == 1:
+    server_vm.AllowPort(quic_ports[0])
+  else:
+    server_vm.AllowPort(quic_ports[0], quic_ports[-1])
   max_port = _NETPERF_PORT_START + 2 * max(1, _STREAMS.value)
   server_vm.AllowPort(_NETPERF_PORT_START, max_port)
 
@@ -1839,12 +2594,15 @@ def Cleanup(benchmark_spec):
       vm.RemoteCommand('sudo pkill -9 -x tcpdump', ignore_failure=True)
   server_vm.RemoteCommand('sudo pkill -x netserver', ignore_failure=True)
   server_vm.RemoteCommand('pkill -x quic_bench', ignore_failure=True)
+  client_vm.RemoteCommand('pkill -x quic_bench', ignore_failure=True)
   server_vm.RemoteCommand(
       f'rm -f {vm_util.VM_TMP_DIR}/quic_server_* '
+      f'{vm_util.VM_TMP_DIR}/quic_start_* '
       f'{vm_util.VM_TMP_DIR}/netserver_*.log',
       ignore_failure=True,
   )
   client_vm.RemoteCommand(
-      f'rm -f {vm_util.VM_TMP_DIR}/quic_client_* {_NETPERF_SCRIPT_PATH}',
+      f'rm -f {vm_util.VM_TMP_DIR}/quic_client_* '
+      f'{vm_util.VM_TMP_DIR}/quic_start_* {_NETPERF_SCRIPT_PATH}',
       ignore_failure=True,
   )

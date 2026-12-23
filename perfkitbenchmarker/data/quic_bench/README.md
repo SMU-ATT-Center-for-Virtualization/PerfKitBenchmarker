@@ -29,6 +29,9 @@ resumption, and 0-RTT measurements against netperf TCP/UDP baselines.
 - `phase4b_smoke_test.sh`: loopback smoke coverage for QUICHE v1 and v2
   negotiation, including v2 0-RTT handshake validation in the local test
   matrix.
+- `phase5_worker_smoke_test.sh`: loopback multi-worker bulk smoke test using
+  four workers, uneven connection distribution (2/2/1/1), per-worker server
+  ports, and client ready/start barrier synchronization.
 - `netperf_baseline_smoke.sh`: verifies the netperf `TCP_STREAM` and
   `UDP_STREAM` commands and CPU utilization fields used for the baseline.
 
@@ -77,6 +80,13 @@ Multi-connection example (4 connections, 2 streams each = 8 streams):
 
 ```bash
 CONNECTIONS=4 STREAMS=2 ./smoke_test.sh /tmp/quiche_bench/quic_bench 4441
+```
+
+Multi-worker barrier smoke example (4 workers with 2/2/1/1 connections and
+per-worker server ports):
+
+```bash
+./phase5_worker_smoke_test.sh /tmp/quiche_bench/quic_bench 4530
 ```
 
 The smoke test verifies:
@@ -221,13 +231,16 @@ Preparation:
 - Installs the existing pinned `netperf` package on both VMs and starts
   netperf servers for the configured stream count.
 - Generates a self-signed QUIC test certificate on the server.
-- Opens the QUIC UDP port and netperf ports through the provider firewall
-  helper.
+- Opens the QUIC UDP port (or contiguous multi-worker port range) and netperf
+  ports through the provider firewall helper.
 
 Execution:
 
 - Runs one warmup per transport (when warmup duration is non-zero).
 - Runs timed trials with transport order reversed on alternating trials.
+- For multi-worker QUIC bulk trials, launches one server and client process per
+  worker on contiguous ports and uses a shared start-file barrier so all
+  workers begin their timed transfers together.
 - Samples `/proc/stat` on both VMs around each trial to compute VM-wide CPU
   seconds, user/system/irq/softirq/steal breakdown, utilization, and combined
   CPU seconds per GiB.
@@ -242,6 +255,38 @@ Initial flags include `--quic_transport_transports` (default `QUIC,TCP,UDP`),
 `--quic_transport_quic_streams_per_connection` (defaults to
 `--quic_transport_streams`), QUIC chunk/congestion/window/packet-size controls,
 and netperf TCP/UDP payload-size controls.
+
+Multi-worker QUIC bulk execution:
+- `--quic_transport_quic_workers` controls the number of independent
+  `quic_bench` worker processes used for `workload=bulk`. The default `0`
+  selects automatic mode: one worker per configured QUIC connection.
+- `--quic_transport_quic_workers=1` preserves a single process/event loop.
+- Any explicit count greater than 1 is valid provided it does not exceed
+  `--quic_transport_quic_connections`. Connections are partitioned evenly with
+  any remainder assigned to the first workers. For example, 6 connections
+  with 4 workers yields connection counts `[2, 2, 1, 1]` across workers.
+- Multi-worker mode is not supported for `workload=rr`; RR and handshake
+  benchmarks remain single-worker.
+- Each worker gets an independent server process on a contiguous UDP port
+  starting at `--quic_transport_port` (`base + worker_index`), and the
+  firewall allows the contiguous worker port range. Pcap captures all worker
+  ports using a UDP port range filter.
+- Client workers synchronize on per-worker ready files and a shared start file
+  so timed bulk transfers begin together. Aggregate throughput/bytes/process
+  CPU are summed across workers; VM-wide `/proc/stat` CPU metrics remain
+  VM-wide measurements. Handshake latency is the maximum worker handshake
+  time, SRTT is packet-weighted across workers, and QUIC packet counters are
+  summed.
+- With `--quic_transport_rate_mbps` set, the aggregate target is divided
+  equally across workers.
+- CPU affinity (`taskset`/`numactl`) is inherited by every worker; workers
+  share the configured CPU set rather than receiving separate strict CPU
+  pins.
+- A single QUIC connection with multiple streams still uses one event loop.
+  To scale across cores, configure multiple connections and workers, for
+  example `--quic_transport_quic_connections=4
+  --quic_transport_quic_streams_per_connection=1` (automatic 4 workers), or
+  `--quic_transport_quic_connections=6 --quic_transport_quic_workers=4`.
 
 Congestion-control controls:
 - `--quic_transport_quic_congestion_control` selects one QUICHE algorithm;
@@ -343,7 +388,8 @@ NETPERF_BIN=/path/to/netperf NETSERVER_BIN=/path/to/netserver \
   `numactl --physcpubind/--cpunodebind ... --membind ...`. Affinity applies to
   the QUIC harness processes and to the netperf/netserver process groups
   (netperf workers inherit their parent affinity; per-worker distinct pinning
-  is not implemented).
+  is not implemented). Multi-worker QUIC processes each inherit the configured
+  CPU set.
 - **tc netem impairment:** structured flags
   `--quic_transport_netem_delay_ms`,
   `--quic_transport_netem_jitter_ms`,
@@ -355,11 +401,12 @@ NETPERF_BIN=/path/to/netperf NETSERVER_BIN=/path/to/netserver \
   overwrite an unexpected custom root qdisc, applies `netem` before warmup,
   and removes it in Cleanup (including partial/failure paths).
 - **pcap capture:** `--quic_transport_pcap` installs `tcpdump` on both VMs and
-  captures QUIC trial traffic (UDP port filter) on both client and server. The
-  per-trial `.pcap` files are pulled into the PKB run directory as
-  `quic_server_<tag>.pcap` and `quic_client_<tag>.pcap`. Capture adds CPU and
-  timing overhead and is intended for diagnostics. qlog remains deferred
-  because the pinned QUICHE revision has no qlog support.
+  captures QUIC trial traffic (UDP port filter, or a contiguous UDP port range
+  for multi-worker trials) on both client and server. The per-trial `.pcap`
+  files are pulled into the PKB run directory as `quic_server_<tag>.pcap` and
+  `quic_client_<tag>.pcap`. Capture adds CPU and timing overhead and is
+  intended for diagnostics. qlog remains deferred because the pinned QUICHE
+  revision has no qlog support.
 - **Validation:** local unit/smoke tests cover v1/v2 harness runs, pinning
   prefixes, netem spec/qdisc commands, and pcap start/stop commands.
   - GCP run `quice4b1` (`quic_transport`, QUIC-only) succeeded with QUICHE v2,
@@ -397,6 +444,34 @@ combined CPU-s/GiB):
 
 The netperf TCP congestion-control values reported by netperf's local/remote
 congestion-control selectors matched the requested values for all runs.
+
+### Multi-worker QUIC bulk validation
+
+- Local `phase5_worker_smoke_test.sh` passed with 4 workers, uneven connection
+  distribution `[2, 2, 1, 1]` (6 connections total), server ports
+  4530-4533, client ready/start barriers, and aggregate bytes of about
+  1.1 GB on loopback.
+- GCP run `quicworkers4`: client `n2-standard-2`, server `n2-standard-16`,
+  QUICHE v1, BBR, 6 connections x 1 stream, 4 workers, 3 s trials, warmup
+  1 s. Both trials succeeded: 2307.8 and 2339.4 Mbps aggregate; client process
+  CPU 5.93 and 5.96 CPU-s per 3 s trial (~2 cores), client VM utilization
+  85.3% and 86.2% of its 2 vCPUs; server process CPU 4.31 and 4.06 CPU-s;
+  zero loss/retransmits. Metadata recorded workers `4`, worker connections
+  `[2, 2, 1, 1]`, and worker ports `[4433, 4434, 4435, 4436]`.
+- GCP control/scaling runs `quicw8w1` (1 worker) and `quicw8w4` (4 workers):
+  client `n2-standard-8`, server `n2-standard-16`, QUICHE v1, BBR,
+  4 connections x 1 stream, 3 s trials x 2, warmup 1 s.
+  - 1 worker: 1856.3 and 1799.1 Mbps; client process CPU 3.00 and 2.84 CPU-s
+    per trial (~1 core); client VM utilization 12.1% and 11.2% (~1 of 8
+    vCPUs); server process CPU 2.60 and 2.90 CPU-s.
+  - 4 workers: 5846.1 and 6045.0 Mbps; client process CPU 11.92 and 11.77
+    CPU-s per trial (~4 cores); client VM utilization 45.8% and 43.1% (~3.6
+    of 8 vCPUs); server process CPU 9.62 and 10.99 CPU-s.
+  - Four workers delivered about 3.2x the throughput of one worker on the
+    same VM configuration, with all four worker processes active on both
+    client and server instead of one process pinned to a single core.
+- Runs succeeded with 100% PKB success rate, and all temporary GCP instances,
+  networks, and firewall rules were deleted after validation.
 
 ### Phase 3.5 and Phase 4A additions
 

@@ -14,6 +14,7 @@
 """Tests for quic_transport_benchmark."""
 
 import json
+import re
 import unittest
 from unittest import mock
 
@@ -444,6 +445,100 @@ class CommandBuilderTest(absltest.TestCase):
       ):
         pass
 
+  def testBuildQuicClientBackgroundBarrierCommand(self):
+    cmd = quic_transport_benchmark.BuildQuicClientBackgroundCommand(
+        server_ip='10.0.0.2',
+        port=4434,
+        streams=2,
+        duration_seconds=5,
+        timeout_seconds=40,
+        output_file='/tmp/client_w1.json',
+        log_file='/tmp/client_w1.log',
+        connections=2,
+        ready_file='/tmp/client_w1.ready',
+        start_file='/tmp/quic_start',
+        binary_path='/opt/pkb/quic_bench',
+    )
+    self.assertIn('nohup /opt/pkb/quic_bench ', cmd)
+    self.assertIn('--connections=2 --streams=2', cmd)
+    self.assertIn('--port=4434', cmd)
+    self.assertIn('--ready_file=/tmp/client_w1.ready', cmd)
+    self.assertIn('--start_file=/tmp/quic_start', cmd)
+    self.assertIn('--output=/tmp/client_w1.json client', cmd)
+    self.assertTrue(
+        cmd.endswith('> /tmp/client_w1.log 2>&1 < /dev/null & echo $!')
+    )
+
+  @flagsaver.flagsaver(
+      quic_transport_workload='bulk',
+      quic_transport_quic_connections=6,
+      quic_transport_quic_workers=0,
+  )
+  def testResolveQuicWorkersAuto(self):
+    self.assertEqual(quic_transport_benchmark.ResolveQuicWorkers(), 6)
+
+  @flagsaver.flagsaver(
+      quic_transport_workload='bulk',
+      quic_transport_quic_connections=6,
+      quic_transport_quic_workers=4,
+  )
+  def testResolveQuicWorkersExplicit(self):
+    self.assertEqual(quic_transport_benchmark.ResolveQuicWorkers(), 4)
+
+  @flagsaver.flagsaver(
+      quic_transport_workload='bulk',
+      quic_transport_quic_connections=6,
+      quic_transport_quic_workers=8,
+  )
+  def testResolveQuicWorkersRejectsMoreThanConnections(self):
+    with self.assertRaises(ValueError):
+      quic_transport_benchmark.ResolveQuicWorkers()
+
+  @flagsaver.flagsaver(
+      quic_transport_workload='rr',
+      quic_transport_quic_connections=4,
+      quic_transport_quic_workers=0,
+  )
+  def testResolveQuicWorkersRrStaysSingleWorker(self):
+    self.assertEqual(quic_transport_benchmark.ResolveQuicWorkers(), 1)
+
+  @flagsaver.flagsaver(
+      quic_transport_workload='rr',
+      quic_transport_quic_connections=4,
+      quic_transport_quic_workers=2,
+  )
+  def testResolveQuicWorkersRrRejectsMultiWorker(self):
+    with self.assertRaises(ValueError):
+      quic_transport_benchmark.ResolveQuicWorkers()
+
+  def testPartitionQuicConnections(self):
+    self.assertEqual(
+        quic_transport_benchmark.PartitionQuicConnections(6, 4),
+        [2, 2, 1, 1],
+    )
+    self.assertEqual(
+        quic_transport_benchmark.PartitionQuicConnections(5, 2), [3, 2]
+    )
+    self.assertEqual(
+        quic_transport_benchmark.PartitionQuicConnections(4, 4), [1, 1, 1, 1]
+    )
+    with self.assertRaises(ValueError):
+      quic_transport_benchmark.PartitionQuicConnections(2, 3)
+
+  def testGetQuicWorkerPorts(self):
+    self.assertEqual(
+        quic_transport_benchmark.GetQuicWorkerPorts(3, base_port=4433),
+        [4433, 4434, 4435],
+    )
+    with self.assertRaises(ValueError):
+      quic_transport_benchmark.GetQuicWorkerPorts(2, base_port=65535)
+
+  def testBuildPcapPortRangeCommand(self):
+    cmd = quic_transport_benchmark.BuildPcapStartCommand(
+        'eth0', [4433, 4434, 4435], '/tmp/x.pcap', '/tmp/x.log'
+    )
+    self.assertIn('"udp portrange 4433-4435"', cmd)
+
   def testBuildNetperfRrTemplate(self):
     cmd = quic_transport_benchmark.BuildNetperfCommandTemplate(
         'TCP',
@@ -591,6 +686,159 @@ class ParserTest(absltest.TestCase):
   def testParseQuicResultInvalidJson(self):
     with self.assertRaises(errors.Benchmarks.RunError):
       quic_transport_benchmark.ParseQuicResult('{', 'server')
+
+
+class AggregateQuicResultsTest(absltest.TestCase):
+
+  def testAggregateQuicWorkerResults(self):
+    client_results = [
+        {
+            'connections': 2,
+            'streams': 1,
+            'total_streams': 2,
+            'throughput_mbps': 100.0,
+            'bytes_sent': 1000,
+            'handshake_seconds': 0.01,
+            'duration_seconds': 1.0,
+            'transfer_duration_seconds': 1.1,
+            'streams_acked': 2,
+            'socket_buffer_requested_bytes': 1024,
+            'socket_buffer_effective_receive_bytes': 2048,
+            'socket_buffer_effective_send_bytes': 4096,
+            'cpu': {
+                'transfer_total_seconds': 0.5,
+                'process_total_seconds': 1.0,
+            },
+            'quic': {
+                'packets_received': 10,
+                'packets_retransmitted': 1,
+                'packets_lost': 0,
+                'srtt_us': 100.0,
+            },
+        },
+        {
+            'connections': 1,
+            'streams': 1,
+            'total_streams': 1,
+            'throughput_mbps': 200.0,
+            'bytes_sent': 2000,
+            'handshake_seconds': 0.02,
+            'duration_seconds': 1.2,
+            'transfer_duration_seconds': 1.2,
+            'streams_acked': 1,
+            'socket_buffer_requested_bytes': 1024,
+            'socket_buffer_effective_receive_bytes': 4096,
+            'socket_buffer_effective_send_bytes': 8192,
+            'cpu': {
+                'transfer_total_seconds': 0.3,
+                'process_total_seconds': 0.8,
+            },
+            'quic': {
+                'packets_received': 30,
+                'packets_retransmitted': 2,
+                'packets_lost': 1,
+                'srtt_us': 200.0,
+            },
+        },
+    ]
+    server_results = [
+        {
+            'connections': 2,
+            'streams': 1,
+            'total_streams': 2,
+            'accepted_streams': 2,
+            'finished_streams': 2,
+            'bytes_received': 1000,
+            'throughput_mbps': 100.0,
+            'socket_buffer_effective_receive_bytes': 2048,
+            'socket_buffer_effective_send_bytes': 4096,
+            'cpu': {'transfer_total_seconds': 0.4},
+            'quic': {
+                'packets_received': 10,
+                'packets_lost': 0,
+                'srtt_us': 100.0,
+            },
+        },
+        {
+            'connections': 1,
+            'streams': 1,
+            'total_streams': 1,
+            'accepted_streams': 1,
+            'finished_streams': 1,
+            'bytes_received': 2000,
+            'throughput_mbps': 200.0,
+            'socket_buffer_effective_receive_bytes': 8192,
+            'socket_buffer_effective_send_bytes': 16384,
+            'cpu': {'transfer_total_seconds': 0.2},
+            'quic': {
+                'packets_received': 30,
+                'packets_lost': 1,
+                'srtt_us': 200.0,
+            },
+        },
+    ]
+    client, server = quic_transport_benchmark.AggregateQuicWorkerResults(
+        client_results, server_results
+    )
+    self.assertEqual(client['connections'], 3)
+    self.assertEqual(client['total_streams'], 3)
+    self.assertEqual(client['bytes_sent'], 3000)
+    self.assertEqual(client['throughput_mbps'], 300.0)
+    self.assertEqual(client['streams_acked'], 3)
+    self.assertEqual(client['handshake_seconds'], 0.02)
+    self.assertEqual(client['duration_seconds'], 1.2)
+    self.assertEqual(client['transfer_duration_seconds'], 1.2)
+    self.assertEqual(client['socket_buffer_effective_receive_bytes'], 2048)
+    self.assertEqual(client['socket_buffer_effective_send_bytes'], 4096)
+    self.assertEqual(client['cpu']['transfer_total_seconds'], 0.8)
+    self.assertEqual(client['cpu']['process_total_seconds'], 1.8)
+    self.assertEqual(client['quic']['packets_received'], 40)
+    self.assertEqual(client['quic']['packets_retransmitted'], 3)
+    self.assertEqual(client['quic']['packets_lost'], 1)
+    self.assertAlmostEqual(
+        client['quic']['srtt_us'], (100.0 * 10 + 200.0 * 30) / 40.0
+    )
+    self.assertEqual(server['connections'], 3)
+    self.assertEqual(server['bytes_received'], 3000)
+    self.assertEqual(server['finished_streams'], 3)
+    self.assertAlmostEqual(server['cpu']['transfer_total_seconds'], 0.6)
+    self.assertEqual(server['quic']['packets_lost'], 1)
+
+  def testValidateQuicWorkerResultsMismatch(self):
+    clients = [
+        {'bytes_sent': 100, 'throughput_mbps': 10.0},
+        {'bytes_sent': 200, 'throughput_mbps': 20.0},
+    ]
+    servers = [
+        {'bytes_received': 100},
+        {'bytes_received': 199},
+    ]
+    with self.assertRaises(errors.Benchmarks.RunError):
+      quic_transport_benchmark.ValidateQuicWorkerResults(
+          'bad', clients, servers
+      )
+
+  def testValidateQuicWorkerResultsCountMismatch(self):
+    with self.assertRaises(errors.Benchmarks.RunError):
+      quic_transport_benchmark.ValidateQuicWorkerResults(
+          'bad',
+          [{'bytes_sent': 100, 'throughput_mbps': 10.0}],
+          [],
+      )
+
+  def testValidateQuicWorkerResultsTotals(self):
+    clients = [
+        {'bytes_sent': 100, 'throughput_mbps': 10.0},
+        {'bytes_sent': 200, 'throughput_mbps': 20.0},
+    ]
+    servers = [{'bytes_received': 100}, {'bytes_received': 200}]
+    total_bytes, total_throughput = (
+        quic_transport_benchmark.ValidateQuicWorkerResults(
+            'ok', clients, servers
+        )
+    )
+    self.assertEqual(total_bytes, 300)
+    self.assertEqual(total_throughput, 30.0)
 
 
 class BuildSamplesTest(absltest.TestCase):
@@ -914,6 +1162,184 @@ class TrialRunnerTest(absltest.TestCase):
         )
 
   @flagsaver.flagsaver(
+      quic_transport_workload='bulk',
+      quic_transport_streams=1,
+      quic_transport_quic_connections=6,
+      quic_transport_quic_streams_per_connection=1,
+      quic_transport_quic_workers=4,
+      quic_transport_duration=1,
+  )
+  def testRunQuicMultiWorkerTrial(self):
+    worker_connections = [2, 2, 1, 1]
+    server_launch_commands = []
+    client_launch_commands = []
+
+    def make_client_result(index):
+      return {
+          'status': 'ok',
+          'transport': 'QUIC',
+          'implementation': 'QUICHE',
+          'workload': 'bulk',
+          'quic_version': 'RFCv1',
+          'congestion_control': 'cubic',
+          'connections': worker_connections[index],
+          'streams': 1,
+          'total_streams': worker_connections[index],
+          'bytes_sent': 1000 * (index + 1),
+          'throughput_mbps': 100.0 * (index + 1),
+          'duration_seconds': 1.0,
+          'transfer_duration_seconds': 1.0,
+          'streams_acked': worker_connections[index],
+          'handshake_seconds': 0.01 * (index + 1),
+          'socket_buffer_requested_bytes': 1024 * 1024,
+          'socket_buffer_effective_receive_bytes': 212992,
+          'socket_buffer_effective_send_bytes': 212992,
+          'cpu': {
+              'transfer_total_seconds': 0.5 + 0.1 * index,
+              'process_total_seconds': 1.0,
+          },
+          'quic': {
+              'packets_received': 10 * (index + 1),
+              'packets_retransmitted': index,
+              'packets_lost': 0,
+              'srtt_us': 100.0 * (index + 1),
+          },
+      }
+
+    def make_server_result(index):
+      return {
+          'status': 'ok',
+          'transport': 'QUIC',
+          'implementation': 'QUICHE',
+          'workload': 'bulk',
+          'quic_version': 'RFCv1',
+          'congestion_control': 'cubic',
+          'connections': worker_connections[index],
+          'streams': 1,
+          'total_streams': worker_connections[index],
+          'accepted_streams': worker_connections[index],
+          'finished_streams': worker_connections[index],
+          'bytes_received': 1000 * (index + 1),
+          'throughput_mbps': 100.0 * (index + 1),
+          'socket_buffer_effective_receive_bytes': 212992,
+          'socket_buffer_effective_send_bytes': 212992,
+          'cpu': {'transfer_total_seconds': 0.4 + 0.1 * index},
+          'quic': {
+              'packets_received': 10 * (index + 1),
+              'packets_lost': 0,
+              'srtt_us': 100.0 * (index + 1),
+          },
+      }
+
+    def worker_index_from_path(cmd):
+      match = re.search(r'_w(\d+)\.json$', cmd)
+      self.assertIsNotNone(match, cmd)
+      return int(match.group(1))
+
+    def server_remote(cmd, **kwargs):
+      del kwargs
+      if cmd.startswith('cat '):
+        if cmd.endswith('.log'):
+          return '', ''
+        return json.dumps(make_server_result(worker_index_from_path(cmd))), ''
+      if (
+          cmd.startswith('rm -f') or cmd.startswith('kill -9')
+      ) and 'nohup' not in cmd:
+        return '', ''
+      server_launch_commands.append(cmd)
+      return f'{3000 + len(server_launch_commands)}\n', ''
+
+    def client_remote(cmd, **kwargs):
+      del kwargs
+      if cmd.startswith('cat '):
+        if cmd.endswith('.log'):
+          return '', ''
+        return json.dumps(make_client_result(worker_index_from_path(cmd))), ''
+      if (
+          cmd.startswith('rm -f')
+          or cmd.startswith('kill -9')
+          or cmd.startswith('touch ')
+      ) and 'nohup' not in cmd:
+        return '', ''
+      client_launch_commands.append(cmd)
+      return '\n'.join(str(4000 + i) for i in range(4)) + '\n', ''
+
+    self.server_vm.RemoteCommand.side_effect = server_remote
+    self.server_vm.TryRemoteCommand.return_value = True
+    self.client_vm.RemoteCommand.side_effect = client_remote
+    self.client_vm.TryRemoteCommand.return_value = True
+    stat = quic_transport_benchmark.ProcStat()
+    end_stat = quic_transport_benchmark.ProcStat(user=100, idle=100)
+    with mock.patch.object(
+        quic_transport_benchmark,
+        '_SnapshotCpu',
+        side_effect=[
+            (0.0, stat),
+            (0.0, stat),
+            (1.0, end_stat),
+            (1.0, end_stat),
+        ],
+    ):
+      measurement = quic_transport_benchmark._RunQuicTrial(
+          self.client_vm,
+          self.server_vm,
+          duration_seconds=1,
+          tag='workers',
+          client_clk=100,
+          server_clk=100,
+      )
+
+    self.assertEqual(measurement.transport, 'QUIC')
+    self.assertEqual(measurement.throughput_mbps, 1000.0)
+    self.assertEqual(measurement.delivered_bytes, 10000)
+    self.assertEqual(measurement.native['workers'], 4)
+    self.assertEqual(measurement.native['worker_connections'], [2, 2, 1, 1])
+    self.assertEqual(
+        measurement.native['worker_ports'], [4433, 4434, 4435, 4436]
+    )
+    self.assertEqual(
+        measurement.native['client']['cpu']['transfer_total_seconds'], 2.6
+    )
+    self.assertEqual(
+        measurement.native['server']['cpu']['transfer_total_seconds'], 2.2
+    )
+    self.assertEqual(measurement.native['client']['handshake_seconds'], 0.04)
+    self.assertLen(server_launch_commands, 4)
+    self.assertEqual(
+        [cmd.split('--port=')[1].split()[0] for cmd in server_launch_commands],
+        ['4433', '4434', '4435', '4436'],
+    )
+    self.assertEqual(
+        sum('--connections=2' in cmd for cmd in server_launch_commands), 2
+    )
+    self.assertEqual(
+        sum('--connections=1' in cmd for cmd in server_launch_commands), 2
+    )
+    self.assertLen(client_launch_commands, 1)
+    launch = client_launch_commands[0]
+    for port in (4433, 4434, 4435, 4436):
+      self.assertIn(f'--port={port}', launch)
+    self.assertEqual(launch.count('--start_file='), 4)
+    self.assertIn('--ready_file=', launch)
+
+    samples = quic_transport_benchmark._BuildSamples(measurement, trial=0)
+    by_name = {s.metric: s for s in samples}
+    self.assertEqual(by_name['payload_throughput'].value, 1000.0)
+    self.assertEqual(by_name['quic_client_process_cpu_seconds'].value, 2.6)
+    self.assertEqual(by_name['quic_server_process_cpu_seconds'].value, 2.2)
+    self.assertEqual(by_name['handshake_latency'].value, 40.0)
+    metadata = by_name['payload_throughput'].metadata
+    self.assertEqual(metadata['quic_workers'], 4)
+    self.assertEqual(metadata['quic_worker_connections'], [2, 2, 1, 1])
+    self.assertEqual(metadata['quic_worker_ports'], [4433, 4434, 4435, 4436])
+
+    cleanup_cmds = [
+        c.args[0] for c in self.client_vm.RemoteCommand.call_args_list
+    ]
+    for pid in (4000, 4001, 4002, 4003):
+      self.assertTrue(any(f'kill -9 {pid}' in cmd for cmd in cleanup_cmds))
+
+  @flagsaver.flagsaver(
       quic_transport_workload='rr',
       quic_transport_request_bytes=64,
       quic_transport_socket_buffer_bytes=4096,
@@ -1098,6 +1524,36 @@ class LifecycleTest(absltest.TestCase):
     self.assertTrue(any('openssl req' in cmd for cmd in commands))
     self.assertTrue(any('netserver' in cmd for cmd in commands))
     self.assertTrue(spec.always_call_cleanup)
+
+  @flagsaver.flagsaver(
+      quic_transport_quic_connections=6,
+      quic_transport_quic_workers=4,
+  )
+  def testPrepareAllowsQuicWorkerPortRange(self):
+    spec, client_vm, server_vm = self._BenchmarkSpec()
+    with mock.patch.object(quic_transport_benchmark.quiche, 'PrepareClientVM'):
+      with mock.patch.object(
+          quic_transport_benchmark.data,
+          'ResourcePath',
+          return_value='/local/netperf_test.py',
+      ):
+        with mock.patch.object(
+            quic_transport_benchmark.background_tasks,
+            'RunThreaded',
+            side_effect=lambda fn, vms: [fn(vm) for vm in vms],
+        ):
+          quic_transport_benchmark.Prepare(spec)
+    allow_calls = [c.args for c in server_vm.AllowPort.call_args_list]
+    self.assertIn((4433, 4436), allow_calls)
+
+  @flagsaver.flagsaver(
+      quic_transport_quic_connections=6,
+      quic_transport_quic_workers=8,
+  )
+  def testPrepareRejectsTooManyWorkers(self):
+    spec, _, _ = self._BenchmarkSpec()
+    with self.assertRaises(errors.Benchmarks.PrepareException):
+      quic_transport_benchmark.Prepare(spec)
 
   @flagsaver.flagsaver(quic_transport_netem_delay_ms=5)
   def testCleanupRemovesNetem(self):

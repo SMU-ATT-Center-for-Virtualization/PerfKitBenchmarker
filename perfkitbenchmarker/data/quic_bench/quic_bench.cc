@@ -185,7 +185,12 @@ DEFINE_QUICHE_COMMAND_LINE_FLAG(
 
 DEFINE_QUICHE_COMMAND_LINE_FLAG(
     std::string, ready_file, "",
-    "Server mode: write a readiness marker to this file after binding UDP.");
+    "Server mode: write a readiness marker after binding UDP. Client bulk "
+    "mode: write a readiness marker after all connections complete handshake.");
+
+DEFINE_QUICHE_COMMAND_LINE_FLAG(
+    std::string, start_file, "",
+    "Client bulk mode: wait for this file before starting the timed transfer.");
 
 namespace {
 
@@ -220,6 +225,7 @@ struct Options {
   int idle_timeout_seconds = 60;
   std::string output;
   std::string ready_file;
+  std::string start_file;
 };
 
 struct CpuUsage {
@@ -552,6 +558,12 @@ void WriteReadyFile(const std::string& path) {
   }
   out << "ready\n";
   out.close();
+}
+
+bool FileExists(const std::string& path) {
+  if (path.empty()) return true;
+  std::ifstream input(path, std::ios::binary);
+  return input.good();
 }
 
 std::unique_ptr<quic::ProofSource> LoadProofSource(const Options& options) {
@@ -2114,6 +2126,17 @@ int RunClient(const Options& options) {
     }
   }
 
+  if (!options.ready_file.empty() || !options.start_file.empty()) {
+    WriteReadyFile(options.ready_file);
+    while (!FileExists(options.start_file)) {
+      if (Clock::now() >= deadline) {
+        std::cerr << "Timed out waiting for start file: " << options.start_file
+                  << std::endl;
+        return 1;
+      }
+      event_loop->RunEventLoopOnce(quic::QuicTime::Delta::FromMilliseconds(10));
+    }
+  }
   const std::string payload(static_cast<size_t>(options.chunk_bytes), 'Q');
   uint64_t bytes_sent = 0;
   const Clock::time_point transfer_start = Clock::now();
@@ -2366,6 +2389,7 @@ Options ParseOptions(const std::string& mode) {
       quiche::GetQuicheCommandLineFlag(FLAGS_idle_timeout_seconds);
   options.output = quiche::GetQuicheCommandLineFlag(FLAGS_output);
   options.ready_file = quiche::GetQuicheCommandLineFlag(FLAGS_ready_file);
+  options.start_file = quiche::GetQuicheCommandLineFlag(FLAGS_start_file);
   return options;
 }
 
