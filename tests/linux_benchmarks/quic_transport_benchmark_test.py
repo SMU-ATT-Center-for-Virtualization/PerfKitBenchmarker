@@ -402,6 +402,48 @@ class CommandBuilderTest(absltest.TestCase):
     self.assertIn('sudo kill -INT 1234', cmds)
     self.assertIn('sudo kill -9 1234', cmds)
 
+  def testBuildNetperfTcpCongestionControlTemplate(self):
+    tcp_cmd = quic_transport_benchmark.BuildNetperfCommandTemplate(
+        'TCP', '10.0.0.2', 5, 131072, 1250, tcp_congestion_control='bbr'
+    )
+    self.assertIn('-T TCP -d STREAM -m 131072 -M 131072 -K bbr,bbr', tcp_cmd)
+    udp_cmd = quic_transport_benchmark.BuildNetperfCommandTemplate(
+        'UDP', '10.0.0.2', 5, 131072, 1250, tcp_congestion_control='bbr'
+    )
+    self.assertNotIn('-K ', udp_cmd)
+
+  @flagsaver.flagsaver(
+      quic_transport_quic_congestion_controls=['cubic', 'bbr'],
+      quic_transport_netperf_tcp_congestion_controls=['cubic', 'bbr'],
+  )
+  def testBuildTransportVariantsSweep(self):
+    variants = quic_transport_benchmark._BuildTransportVariants(
+        ['QUIC', 'TCP', 'UDP']
+    )
+    self.assertEqual(
+        [(v.transport, v.label) for v in variants],
+        [
+            ('QUIC', 'quic_cubic'),
+            ('QUIC', 'quic_bbr'),
+            ('TCP', 'tcp_cubic'),
+            ('TCP', 'tcp_bbr'),
+            ('UDP', 'udp'),
+        ],
+    )
+    self.assertEqual(
+        [v.quic_congestion_control for v in variants[:2]], ['cubic', 'bbr']
+    )
+    self.assertEqual(
+        [v.tcp_congestion_control for v in variants[2:4]], ['cubic', 'bbr']
+    )
+
+  def testInvalidCcSweepRejected(self):
+    with self.assertRaises(flags.IllegalFlagValueError):
+      with flagsaver.flagsaver(
+          quic_transport_quic_congestion_controls=['cubic', 'bogus']
+      ):
+        pass
+
   def testBuildNetperfRrTemplate(self):
     cmd = quic_transport_benchmark.BuildNetperfCommandTemplate(
         'TCP',
@@ -1079,9 +1121,16 @@ class LifecycleTest(absltest.TestCase):
     calls = []
 
     def fake_run(
-        client, server, transport, duration, tag, client_clk, server_clk
+        client,
+        server,
+        transport,
+        duration,
+        tag,
+        client_clk,
+        server_clk,
+        **kwargs,
     ):
-      del client, server, client_clk, server_clk
+      del client, server, client_clk, server_clk, kwargs
       calls.append((transport, duration, tag))
       return quic_transport_benchmark.Measurement(
           transport=transport,

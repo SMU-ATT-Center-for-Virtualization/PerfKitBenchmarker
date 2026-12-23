@@ -243,6 +243,18 @@ Initial flags include `--quic_transport_transports` (default `QUIC,TCP,UDP`),
 `--quic_transport_streams`), QUIC chunk/congestion/window/packet-size controls,
 and netperf TCP/UDP payload-size controls.
 
+Congestion-control controls:
+- `--quic_transport_quic_congestion_control` selects one QUICHE algorithm;
+  `--quic_transport_quic_congestion_controls` accepts a list to sweep
+  (`cubic,reno,bbr,bbr2,bbr3`) in one run.
+- `--quic_transport_netperf_tcp_congestion_control` selects the netperf TCP
+  baseline algorithm (default `cubic`);
+  `--quic_transport_netperf_tcp_congestion_controls` accepts a list such as
+  `cubic,bbr`. The algorithm is passed to netperf via
+  `-K local,remote`, and the actual local/remote congestion-control values
+  reported by netperf are validated. UDP has no congestion-control algorithm,
+  so UDP is always run once as a baseline.
+
 For a fair multi-connection comparison matching netperf's parallel processes,
 configure the same number of QUIC connections and netperf streams, with one
 stream per QUIC connection, for example:
@@ -271,17 +283,19 @@ with CPU reporting enabled before the `--` separator:
 
 ```text
 netperf -p <ctrl> -t OMNI -H <host> -l <seconds> -c -C -- \
-  -T TCP -d STREAM -m 131072 -M 131072 -P ,<data> \
+  -T TCP -d STREAM -m 131072 -M 131072 -K cubic,cubic -P ,<data> \
   -o THROUGHPUT,THROUGHPUT_UNITS,LOCAL_CPU_UTIL,REMOTE_CPU_UTIL,\
 LOCAL_CPU_PERCENT_USER,LOCAL_CPU_PERCENT_SYSTEM,\
-REMOTE_CPU_PERCENT_USER,REMOTE_CPU_PERCENT_SYSTEM
+REMOTE_CPU_PERCENT_USER,REMOTE_CPU_PERCENT_SYSTEM,\
+LOCAL_CONG_CONTROL,REMOTE_CONG_CONTROL
 ```
 
 For UDP, use `-T UDP -d STREAM -R 1 -m 1250 -M 1250` (and a separate data
 port). The pinned netperf build verified these output fields:
-`THROUGHPUT`, `THROUGHPUT_UNITS`, `LOCAL_CPU_UTIL`, `REMOTE_CPU_UTIL`, and the
-local/remote user/system CPU percentage fields. Without `-c -C`, netperf reports
-`-1.00` for CPU utilization.
+`THROUGHPUT`, `THROUGHPUT_UNITS`, `LOCAL_CPU_UTIL`, `REMOTE_CPU_UTIL`, the
+local/remote user/system CPU percentage fields, and the local/remote congestion
+control algorithm fields. Without `-c -C`, netperf reports `-1.00` for CPU
+utilization.
 
 Verify locally with:
 
@@ -363,6 +377,26 @@ NETPERF_BIN=/path/to/netperf NETSERVER_BIN=/path/to/netserver \
   - Note: PKB only invokes benchmark `Cleanup` when `always_call_cleanup` is
     set; the benchmark now sets this in `Prepare` so netem/pcap/process cleanup
     runs on successful runs as well as failures.
+
+### Congestion-control sweep validation
+
+GCP run `quiccc1` (`quic_transport`, bulk, QUICHE v1, 4 connections x 1 stream
+vs 4 netperf processes, 3 s trials, warmup 1 s, 2 trials) tested all QUIC
+congestion controls and TCP cubic/bbr baselines. UDP was run once as a baseline
+because UDP has no congestion control. Results (Mbits/s range and mean
+combined CPU-s/GiB):
+
+- QUIC cubic: 1770.2 / 2076.6 Mbps; 9.11 / 8.00 CPU-s/GiB.
+- QUIC reno: 1575.2 / 1682.1 Mbps; 10.23 / 9.85 CPU-s/GiB.
+- QUIC bbr: 2007.5 / 2191.0 Mbps; 8.50 / 7.61 CPU-s/GiB.
+- QUIC bbr2: 1584.0 / 2195.7 Mbps; 9.98 / 7.56 CPU-s/GiB.
+- QUIC bbr3: 1896.4 / 1887.1 Mbps; 8.70 / 8.68 CPU-s/GiB.
+- TCP cubic: 9488.3 / 9313.4 Mbps; 0.851 / 0.702 CPU-s/GiB.
+- TCP bbr: 9375.5 / 9744.8 Mbps; 0.834 / 0.782 CPU-s/GiB.
+- UDP baseline: 7657.4 / 7588.9 Mbps; 3.16 / 3.43 CPU-s/GiB.
+
+The netperf TCP congestion-control values reported by netperf's local/remote
+congestion-control selectors matched the requested values for all runs.
 
 ### Phase 3.5 and Phase 4A additions
 

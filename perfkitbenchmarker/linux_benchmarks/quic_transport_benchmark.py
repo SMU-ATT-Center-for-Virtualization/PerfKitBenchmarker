@@ -215,11 +215,36 @@ _QUIC_CHUNK_BYTES = flags.DEFINE_integer(
     'QUIC application payload write size in bytes.',
     lower_bound=1,
 )
+_CONGESTION_CONTROL_CHOICES = ('cubic', 'reno', 'bbr', 'bbr2', 'bbr3')
+
 _QUIC_CONGESTION_CONTROL = flags.DEFINE_enum(
     'quic_transport_quic_congestion_control',
     'cubic',
-    ['cubic', 'reno', 'bbr', 'bbr2', 'bbr3'],
+    _CONGESTION_CONTROL_CHOICES,
     'QUICHE congestion control algorithm.',
+)
+_QUIC_CONGESTION_CONTROLS = flags.DEFINE_list(
+    'quic_transport_quic_congestion_controls',
+    None,
+    (
+        'Optional list of QUICHE congestion control algorithms to sweep in one '
+        'run (overrides --quic_transport_quic_congestion_control).'
+    ),
+)
+_NETPERF_TCP_CONGESTION_CONTROL = flags.DEFINE_enum(
+    'quic_transport_netperf_tcp_congestion_control',
+    'cubic',
+    _CONGESTION_CONTROL_CHOICES,
+    'TCP congestion control algorithm for netperf TCP baselines.',
+)
+_NETPERF_TCP_CONGESTION_CONTROLS = flags.DEFINE_list(
+    'quic_transport_netperf_tcp_congestion_controls',
+    None,
+    (
+        'Optional list of netperf TCP congestion control algorithms to sweep '
+        'in one run (overrides '
+        '--quic_transport_netperf_tcp_congestion_control).'
+    ),
 )
 _STREAM_WINDOW_BYTES = flags.DEFINE_integer(
     'quic_transport_stream_window_bytes',
@@ -276,6 +301,30 @@ def _IsValidCpuList(value):
   return not value or bool(_CPU_LIST_PATTERN.match(value))
 
 
+def _ValidateCcSweep(values):
+  if values is None:
+    return True
+  return bool(values) and set(
+      value.strip().lower() for value in values
+  ).issubset(_CONGESTION_CONTROL_CHOICES)
+
+
+flags.register_validator(
+    'quic_transport_quic_congestion_controls',
+    _ValidateCcSweep,
+    message=(
+        'quic_transport_quic_congestion_controls must contain cubic, '
+        'reno, bbr, bbr2, and/or bbr3.'
+    ),
+)
+flags.register_validator(
+    'quic_transport_netperf_tcp_congestion_controls',
+    _ValidateCcSweep,
+    message=(
+        'quic_transport_netperf_tcp_congestion_controls must contain '
+        'cubic, reno, bbr, bbr2, and/or bbr3.'
+    ),
+)
 flags.register_validator(
     'quic_transport_client_cpu_list',
     _IsValidCpuList,
@@ -304,7 +353,7 @@ _NETPERF_SELECTORS = (
     'THROUGHPUT,THROUGHPUT_UNITS,ELAPSED_TIME,LOCAL_BYTES_SENT,'
     'LOCAL_CPU_UTIL,REMOTE_CPU_UTIL,LOCAL_CPU_PERCENT_USER,'
     'LOCAL_CPU_PERCENT_SYSTEM,REMOTE_CPU_PERCENT_USER,'
-    'REMOTE_CPU_PERCENT_SYSTEM'
+    'REMOTE_CPU_PERCENT_SYSTEM,LOCAL_CONG_CONTROL,REMOTE_CONG_CONTROL'
 )
 _NETPERF_RR_SELECTORS = (
     _NETPERF_SELECTORS
@@ -364,6 +413,8 @@ class NetperfRow:
   p99_latency_us: float = 0.0
   min_latency_us: float = 0.0
   max_latency_us: float = 0.0
+  local_congestion_control: str = ''
+  remote_congestion_control: str = ''
 
 
 @dataclasses.dataclass
@@ -377,6 +428,16 @@ class Measurement:
   client_cpu: CpuDelta
   server_cpu: CpuDelta
   native: dict
+
+
+@dataclasses.dataclass(frozen=True)
+class TransportVariant:
+  """One transport/algorithm combination to benchmark."""
+
+  transport: str
+  quic_congestion_control: str = ''
+  tcp_congestion_control: str = ''
+  label: str = ''
 
 
 def ParseProcStat(text):
@@ -450,6 +511,55 @@ def _QuicStreamsPerConnection():
   if _QUIC_STREAMS_PER_CONNECTION.value is not None:
     return _QUIC_STREAMS_PER_CONNECTION.value
   return _STREAMS.value
+
+
+def _GetQuicCongestionControls():
+  """Returns the configured QUIC congestion control algorithms."""
+  if _QUIC_CONGESTION_CONTROLS.value is not None:
+    return [
+        value.strip().lower()
+        for value in _QUIC_CONGESTION_CONTROLS.value
+        if value.strip()
+    ]
+  return [_QUIC_CONGESTION_CONTROL.value]
+
+
+def _GetNetperfTcpCongestionControls():
+  """Returns the configured netperf TCP congestion control algorithms."""
+  if _NETPERF_TCP_CONGESTION_CONTROLS.value is not None:
+    return [
+        value.strip().lower()
+        for value in _NETPERF_TCP_CONGESTION_CONTROLS.value
+        if value.strip()
+    ]
+  return [_NETPERF_TCP_CONGESTION_CONTROL.value]
+
+
+def _BuildTransportVariants(transports):
+  """Expands transports into congestion-control-specific trial variants."""
+  variants = []
+  for transport in transports:
+    if transport == 'QUIC':
+      controls = _GetQuicCongestionControls()
+      for cc in controls:
+        label = 'quic' if len(controls) == 1 else f'quic_{cc}'
+        variants.append(
+            TransportVariant(
+                transport='QUIC', quic_congestion_control=cc, label=label
+            )
+        )
+    elif transport == 'TCP':
+      controls = _GetNetperfTcpCongestionControls()
+      for cc in controls:
+        label = 'tcp' if len(controls) == 1 else f'tcp_{cc}'
+        variants.append(
+            TransportVariant(
+                transport='TCP', tcp_congestion_control=cc, label=label
+            )
+        )
+    else:
+      variants.append(TransportVariant(transport='UDP', label='udp'))
+  return variants
 
 
 def ValidateCpuList(cpu_list):
@@ -666,9 +776,11 @@ def BuildQuicServerCommand(
     socket_buffer_bytes=1024 * 1024,
     quic_version='v1',
     affinity_prefix='',
+    congestion_control=None,
 ):
   """Builds the shell command that starts the QUIC server in the background."""
   binary = binary_path or quiche.QUICHE_BENCH_PATH
+  congestion_control = congestion_control or _QUIC_CONGESTION_CONTROL.value
   return (
       f'rm -f {ready_file} {output_file}; '
       f'nohup {affinity_prefix}{binary} --host=0.0.0.0 --port={port} '
@@ -676,6 +788,7 @@ def BuildQuicServerCommand(
       f'--connections={connections} --streams={streams} '
       f'--workload={workload} --request_bytes={request_bytes} '
       f'--socket_buffer_bytes={socket_buffer_bytes} '
+      f'--congestion_control={congestion_control} '
       f'--quic_version={quic_version} '
       f'--timeout_seconds={timeout_seconds} '
       '--server_grace_seconds=0.5 '
@@ -699,9 +812,11 @@ def BuildQuicClientCommand(
     rate_mbps=0,
     quic_version='v1',
     affinity_prefix='',
+    congestion_control=None,
 ):
   """Builds the QUIC client command."""
   binary = binary_path or quiche.QUICHE_BENCH_PATH
+  congestion_control = congestion_control or _QUIC_CONGESTION_CONTROL.value
   return (
       f'rm -f {output_file}; '
       f'{affinity_prefix}{binary} --host={server_ip} --port={port} '
@@ -712,7 +827,7 @@ def BuildQuicClientCommand(
       f'--rate_mbps={rate_mbps} --quic_version={quic_version} '
       f'--duration_seconds={duration_seconds} '
       f'--chunk_bytes={_QUIC_CHUNK_BYTES.value} '
-      f'--congestion_control={_QUIC_CONGESTION_CONTROL.value} '
+      f'--congestion_control={congestion_control} '
       f'--stream_window_bytes={_STREAM_WINDOW_BYTES.value} '
       f'--connection_window_bytes={_CONNECTION_WINDOW_BYTES.value} '
       f'--max_packet_size={_MAX_PACKET_SIZE.value} '
@@ -729,6 +844,7 @@ def BuildNetperfCommandTemplate(
     udp_send_size,
     workload='bulk',
     request_bytes=64,
+    tcp_congestion_control='',
 ):
   """Builds a netperf OMNI command template for netperf_test.py."""
   if workload == 'rr':
@@ -746,10 +862,13 @@ def BuildNetperfCommandTemplate(
     selectors = _NETPERF_SELECTORS
   else:
     raise ValueError(f'Unsupported workload: {workload}')
+  cc_arg = ''
+  if transport == 'TCP' and tcp_congestion_control:
+    cc_arg = f' -K {tcp_congestion_control},{tcp_congestion_control}'
   return (
       f'{netperf.NETPERF_PATH} -p {{command_port}} -t OMNI '
       f'-H {server_ip} -l {duration_seconds} -c -C -- '
-      f'{test_args} -P ,{{data_port}} -o {selectors}'
+      f'{test_args}{cc_arg} -P ,{{data_port}} -o {selectors}'
   )
 
 
@@ -834,6 +953,12 @@ def ParseNetperfRow(stdout):
       ),
       min_latency_us=_ParseFloat(row.get('Minimum Latency Microseconds')),
       max_latency_us=_ParseFloat(row.get('Maximum Latency Microseconds')),
+      local_congestion_control=(
+          row.get('Local Congestion Control Algorithm') or ''
+      ).strip(),
+      remote_congestion_control=(
+          row.get('Remote Congestion Control Algorithm') or ''
+      ).strip(),
   )
 
 
@@ -905,9 +1030,16 @@ def _SnapshotCpu(vm):
 
 
 def _RunQuicTrial(
-    client_vm, server_vm, duration_seconds, tag, client_clk, server_clk
+    client_vm,
+    server_vm,
+    duration_seconds,
+    tag,
+    client_clk,
+    server_clk,
+    congestion_control=None,
 ):
   """Runs one QUIC trial and returns a Measurement."""
+  congestion_control = congestion_control or _QUIC_CONGESTION_CONTROL.value
   timeout_seconds = int(duration_seconds + 30)
   server_json = posixpath.join(vm_util.VM_TMP_DIR, f'quic_server_{tag}.json')
   server_ready = posixpath.join(vm_util.VM_TMP_DIR, f'quic_server_{tag}.ready')
@@ -933,6 +1065,7 @@ def _RunQuicTrial(
       workload=_WORKLOAD.value,
       request_bytes=_REQUEST_BYTES.value,
       socket_buffer_bytes=_QUIC_SOCKET_BUFFER_BYTES.value,
+      congestion_control=congestion_control,
       quic_version=_QUIC_VERSION.value,
       affinity_prefix=BuildServerAffinityPrefix(),
       timeout_seconds=timeout_seconds,
@@ -949,6 +1082,7 @@ def _RunQuicTrial(
       request_bytes=_REQUEST_BYTES.value,
       socket_buffer_bytes=_QUIC_SOCKET_BUFFER_BYTES.value,
       rate_mbps=_QUIC_RATE_MBPS.value,
+      congestion_control=congestion_control,
       quic_version=_QUIC_VERSION.value,
       affinity_prefix=BuildClientAffinityPrefix(),
       duration_seconds=duration_seconds,
@@ -1091,9 +1225,13 @@ def _RunNetperfTrial(
     tag,
     client_clk,
     server_clk,
+    tcp_congestion_control=None,
 ):
   """Runs one netperf TCP_STREAM or UDP_STREAM trial."""
   del tag
+  tcp_congestion_control = (
+      tcp_congestion_control or _NETPERF_TCP_CONGESTION_CONTROL.value
+  )
   template = BuildNetperfCommandTemplate(
       transport=transport,
       server_ip=server_vm.internal_ip,
@@ -1102,6 +1240,9 @@ def _RunNetperfTrial(
       udp_send_size=_NETPERF_UDP_SEND_SIZE.value,
       workload=_WORKLOAD.value,
       request_bytes=_REQUEST_BYTES.value,
+      tcp_congestion_control=(
+          tcp_congestion_control if transport == 'TCP' else ''
+      ),
   )
   remote_cmd = (
       f'{BuildClientAffinityPrefix()}python3 {_NETPERF_SCRIPT_PATH} '
@@ -1118,6 +1259,24 @@ def _RunNetperfTrial(
   server_end_wall, server_end_stat = _SnapshotCpu(server_vm)
 
   rows = ParseNetperfScriptOutput(stdout)
+  if transport == 'TCP':
+    mismatched = [
+        row
+        for row in rows
+        if (
+            row.local_congestion_control
+            and row.local_congestion_control != tcp_congestion_control
+        )
+        or (
+            row.remote_congestion_control
+            and row.remote_congestion_control != tcp_congestion_control
+        )
+    ]
+    if mismatched:
+      raise errors.Benchmarks.RunError(
+          'netperf TCP congestion control mismatch for'
+          f' {tcp_congestion_control}: {mismatched[0]}'
+      )
   elapsed_from_rows = max((row.elapsed_seconds for row in rows), default=0.0)
   elapsed = max(
       elapsed_from_rows,
@@ -1162,7 +1321,12 @@ def _RunNetperfTrial(
           server_clk,
           server_end_wall - server_start_wall,
       ),
-      native={'rows': [dataclasses.asdict(row) for row in rows]},
+      native={
+          'rows': [dataclasses.asdict(row) for row in rows],
+          'congestion_control': (
+              tcp_congestion_control if transport == 'TCP' else ''
+          ),
+      },
   )
 
 
@@ -1174,11 +1338,19 @@ def _RunMeasurement(
     tag,
     client_clk,
     server_clk,
+    quic_congestion_control=None,
+    tcp_congestion_control=None,
 ):
   """Runs one trial for the selected transport."""
   if transport == 'QUIC':
     return _RunQuicTrial(
-        client_vm, server_vm, duration_seconds, tag, client_clk, server_clk
+        client_vm,
+        server_vm,
+        duration_seconds,
+        tag,
+        client_clk,
+        server_clk,
+        congestion_control=quic_congestion_control,
     )
   if transport in ('TCP', 'UDP'):
     return _RunNetperfTrial(
@@ -1189,6 +1361,7 @@ def _RunMeasurement(
         tag,
         client_clk,
         server_clk,
+        tcp_congestion_control=tcp_congestion_control,
     )
   raise ValueError(f'Unsupported transport: {transport}')
 
@@ -1222,7 +1395,9 @@ def _BuildSamples(measurement, trial):
         'implementation': 'QUICHE',
         'quic_version': client.get('quic_version', 'RFCv1'),
         'requested_quic_version': _QUIC_VERSION.value,
-        'congestion_control': _QUIC_CONGESTION_CONTROL.value,
+        'congestion_control': client.get(
+            'congestion_control', _QUIC_CONGESTION_CONTROL.value
+        ),
         'quic_connections': _QUIC_CONNECTIONS.value,
         'quic_streams_per_connection': _QuicStreamsPerConnection(),
         'total_quic_streams': (
@@ -1253,6 +1428,10 @@ def _BuildSamples(measurement, trial):
       metadata['netperf_tcp_send_size'] = _NETPERF_TCP_SEND_SIZE.value
     else:
       metadata['netperf_udp_send_size'] = _NETPERF_UDP_SEND_SIZE.value
+    if measurement.transport == 'TCP':
+      metadata['netperf_tcp_congestion_control'] = measurement.native.get(
+          'congestion_control', _NETPERF_TCP_CONGESTION_CONTROL.value
+      )
     metadata['netperf_per_process_cpu'] = measurement.native['rows']
   client_cpu = measurement.client_cpu
   server_cpu = measurement.server_cpu
@@ -1576,6 +1755,11 @@ def Prepare(benchmark_spec):
       _NETPERF_PORT_START + 2 * max(1, _STREAMS.value),
       2,
   )
+  if any(cc == 'bbr' for cc in _GetNetperfTcpCongestionControls()):
+    for vm in (client_vm, server_vm):
+      vm.RemoteCommand(
+          'sudo modprobe tcp_bbr 2>/dev/null || true', ignore_failure=True
+      )
   server_affinity = BuildServerAffinityPrefix()
   start_cmds = ' '.join(
       f'nohup {server_affinity}{netperf.NETSERVER_PATH} -p {port} '
@@ -1590,32 +1774,35 @@ def Run(benchmark_spec):
   client_vm = benchmark_spec.vm_groups['client'][0]
   server_vm = benchmark_spec.vm_groups['server'][0]
   transports = [transport.strip().upper() for transport in _TRANSPORTS.value]
+  variants = _BuildTransportVariants(transports)
   client_clk = GetClkTck(client_vm)
   server_clk = GetClkTck(server_vm)
 
   ApplyNetemImpairment(client_vm, server_vm)
   samples = []
   if _WARMUP_DURATION.value > 0:
-    for transport in transports:
+    for variant in variants:
       logging.info(
-          'Running %s warmup for %ss', transport, _WARMUP_DURATION.value
+          'Running %s warmup for %ss', variant.label, _WARMUP_DURATION.value
       )
       _RunMeasurement(
           client_vm,
           server_vm,
-          transport,
+          variant.transport,
           _WARMUP_DURATION.value,
-          f'warmup_{transport.lower()}',
+          f'warmup_{variant.label}',
           client_clk,
           server_clk,
+          quic_congestion_control=variant.quic_congestion_control,
+          tcp_congestion_control=variant.tcp_congestion_control,
       )
 
   for trial in range(_TRIALS.value):
-    order = transports if trial % 2 == 0 else list(reversed(transports))
-    for transport in order:
+    order = variants if trial % 2 == 0 else list(reversed(variants))
+    for variant in order:
       logging.info(
           'Running %s trial %d/%d for %ss',
-          transport,
+          variant.label,
           trial + 1,
           _TRIALS.value,
           _DURATION.value,
@@ -1623,11 +1810,13 @@ def Run(benchmark_spec):
       measurement = _RunMeasurement(
           client_vm,
           server_vm,
-          transport,
+          variant.transport,
           _DURATION.value,
-          f'{transport.lower()}_{trial}',
+          f'{variant.label}_{trial}',
           client_clk,
           server_clk,
+          quic_congestion_control=variant.quic_congestion_control,
+          tcp_congestion_control=variant.tcp_congestion_control,
       )
       samples.extend(_BuildSamples(measurement, trial))
   return samples

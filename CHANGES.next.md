@@ -154,8 +154,9 @@
     CPU overhead against netperf TCP_STREAM and UDP_STREAM baselines. Add
     request/response latency mode (`rr`), fixed-rate pacing, configurable UDP
     socket buffer sizes, a `quic_handshake` benchmark for cold, resumed, and
-    0-RTT handshake latency, QUICHE v1/v2 selection, CPU pinning/NUMA,
-    `tc netem` impairment, and optional pcap capture.
+    0-RTT handshake latency, QUICHE v1/v2 selection, congestion-control
+    sweeps for QUICHE and netperf TCP, CPU pinning/NUMA, `tc netem` impairment,
+    and optional pcap capture.
 -   Add support for TimescaleDB
 -   Add support for Omni
 -   Add support for systems running fedora36 and fedora37
