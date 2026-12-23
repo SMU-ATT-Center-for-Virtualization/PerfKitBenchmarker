@@ -1,0 +1,16 @@
+# Example PerfKitBenchmarker user config for the quic_transport benchmark.
+# Usage:
+#   ./pkb.py --benchmarks=quic_transport \
+#     --benchmark_config_file=perfkitbenchmarker/data/quic_bench/example_quic_transport.yaml
+quic_transport:
+  vm_groups:
+    server:
+      vm_spec:
+        GCP:
+          machine_type: n2-standard-8
+          zone: us-central1-a
+    client:
+      vm_spec:
+        GCP:
+          machine_type: n2-standard-2
+          zone: us-central1-a

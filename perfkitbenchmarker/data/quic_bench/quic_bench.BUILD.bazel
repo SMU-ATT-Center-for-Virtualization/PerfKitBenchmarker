@@ -1,0 +1,12 @@
+
+cc_binary(
+    name = "quic_bench",
+    srcs = ["quic/bench/quic_bench.cc"],
+    deps = [
+        ":io_tool_support",
+        ":quiche_core",
+        ":quiche_tool_support",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+    ],
+)
